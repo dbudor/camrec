@@ -187,3 +187,7 @@ broadcasts go into `W2_PCAP` and its files into `W2_CAMDIR`.
   threads (2 million packets; run it as x86_64 too, the game's memory ordering).
 - **Not covered by the emulator:** the game message (it has no fonts), real devices and drivers.
 - `tools/w2c.py file --wav DIR` writes each player's voice as a `.wav`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
