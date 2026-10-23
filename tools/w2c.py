@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""CamRec plugin data: read the packets from a .w2c file or a pcap (UDP 34755 broadcasts) and print them.
+  w2c.py <file.w2c | capture.pcap[ng] | replay.w2r> [-v] [--wav DIR]
+--wav DIR writes each player's microphone as DIR/pN.wav (16 kHz mono; the silences between speech kept, on the
+plugin's sample clock)."""
+import os, struct, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))            # pcapread.py next to it
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pcap'))   # (war2re tree)
+import pcapread
+
+KINDS = {1: 'START', 2: 'SAMPLES', 3: 'END', 4: 'MICINFO', 5: 'AUDIO'}
+MIC_STATES = {0: 'off', 1: 'starting', 2: 'recording', 3: 'unavailable', 4: 'no device', 5: 'lost', 6: 'stopped'}
+
+IMA_STEP = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
+            107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+            876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428,
+            4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350,
+            22385, 24623, 27086, 29794, 32767]
+IMA_INDEX = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
+
+def adpcm_decode(data, n, pred, index):
+    """IMA ADPCM, low nibble first; the block's own start state."""
+    out = []
+    for i in range(n):
+        code = (data[i >> 1] >> (4 * (i & 1))) & 15 if (i >> 1) < len(data) else 0
+        step = IMA_STEP[index]; vp = step >> 3
+        if code & 4: vp += step
+        if code & 2: vp += step >> 1
+        if code & 1: vp += step >> 2
+        pred = max(-32768, min(32767, pred - vp if code & 8 else pred + vp))
+        index = max(0, min(88, index + IMA_INDEX[code]))
+        out.append(pred)
+    return out
+
+def parse_packet(p):
+    if len(p) < 16 or p[:4] != b'W2CM' or p[4] != 1: return None
+    kind, player, peer, session, seq = p[5], p[6], p[7], *struct.unpack_from('<IH', p, 8)
+    d = dict(kind=kind, player=player, peer=peer, session=session, seq=seq)
+    if kind == 1 and len(p) >= 104:
+        d.update(addr=p[16:32].hex(), map_size=struct.unpack_from('<H', p, 32)[0], extended=p[34], multiplayer=p[35],
+                 tiles=struct.unpack_from('<HH', p, 36), map_rect=struct.unpack_from('<4h', p, 40),
+                 minimap_rect=struct.unpack_from('<4h', p, 48), rng=struct.unpack_from('<I', p, 56)[0],
+                 time='%04d-%02d-%02d %02d:%02d:%02d' % struct.unpack_from('<6H', p, 60),
+                 map=p[72:104].split(b'\0')[0].decode('latin-1'))
+    elif kind == 2:
+        n = struct.unpack_from('<H', p, 16)[0]
+        d['samples'] = [struct.unpack_from('<IHBBhh', p, 20 + 12 * i) for i in range(n) if 20 + 12 * i + 12 <= len(p)]
+    elif kind == 3 and len(p) >= 20:
+        d['tick'] = struct.unpack_from('<I', p, 16)[0]
+    elif kind == 4 and len(p) >= 68:
+        st, codec, rate, block, flags, peak, blocks, drops = struct.unpack_from('<BBHHHIII', p, 16)
+        d.update(state=MIC_STATES.get(st, st), codec=codec, rate=rate, block=block, flags=flags, peak=peak, blocks=blocks,
+                 drops=drops, device=p[36:68].split(b'\0')[0].decode('latin-1'))
+    elif kind == 5 and len(p) >= 36:
+        tick, ms, flags, idx, n, pred, index = struct.unpack_from('<IHHIHhB', p, 16)
+        d.update(tick=tick, ms=ms, start=bool(flags & 1), end=bool(flags & 2), sample=idx, n=n, pred=pred, index=index,
+                 data=p[36:36 + (n + 1) // 2])
+    return d
+
+def from_w2c(b):
+    if b[:4] != b'W2CF': raise ValueError('not a .w2c file')
+    i, out = 8, []
+    while i + 2 <= len(b):
+        n = struct.unpack_from('<H', b, i)[0]; i += 2
+        if i + n > len(b): break
+        out.append(b[i:i + n]); i += n
+    return out
+
+def udp_payloads(path, port=34755):
+    """CamRec packets (UDP payloads to `port`) of a pcap / pcapng, in capture order."""
+    return [bytes(pl) for ts, src, sp, dst, dp, pl in pcapread.udp(path) if dp == port]
+
+def w2c_image(packets):
+    """The packets as a .w2c file image, duplicates dropped (the 'CAMR' chunk pcap2w2r.py appends to a .w2r)."""
+    seen, out = set(), bytearray(b'W2CF' + struct.pack('<I', 1))
+    for p in packets:
+        if p in seen or not parse_packet(p): continue
+        seen.add(p); out += struct.pack('<H', len(p)) + p
+    return bytes(out)
+
+def load(path):
+    b = open(path, 'rb').read()
+    if b[:4] == b'W2CF': return from_w2c(b)
+    if b[:4] == b'W2R1':                                     # a converted .w2r: its CAMR chunk
+        o = 8
+        while o + 8 <= len(b):
+            ln = struct.unpack_from('<I', b, o + 4)[0]
+            if b[o:o + 4] == b'CAMR': return from_w2c(b[o + 8:o + 8 + ln])
+            o += 8 + ln
+        return []
+    return [p for p in udp_payloads(path) if parse_packet(p)]
+
+if __name__ == '__main__':
+    pk = [parse_packet(p) for p in load(sys.argv[1])]
+    pk = [p for p in pk if p]
+    verbose = '-v' in sys.argv
+    ns = 0
+    last_info = {}
+    for p in pk:
+        if p['kind'] == 2:
+            ns += len(p['samples'])
+            if not verbose: continue
+        if p['kind'] == 4:
+            last_info[p['player']] = p
+            if not verbose: continue
+        if p['kind'] == 5:
+            if verbose or p['start']: print('AUDIO', {k: v for k, v in p.items() if k not in ('kind', 'data')})
+            continue
+        print(KINDS.get(p['kind']), {k: v for k, v in p.items() if k not in ('kind', 'samples')}, p.get('samples', '')[:3] if verbose else '')
+    for pl, info in sorted(last_info.items()):
+        print('MICINFO', {k: v for k, v in info.items() if k != 'kind'})
+    au = [p for p in pk if p['kind'] == 5]
+    if au:
+        segs = sum(p['start'] for p in au)
+        print(f'microphone: {len(au)} blocks, {segs} speech segments, {sum(p["n"] for p in au) / 16000:.1f} s of audio')
+    if '--wav' in sys.argv and au:
+        out = sys.argv[sys.argv.index('--wav') + 1]; os.makedirs(out, exist_ok=True)
+        for pl in sorted({p['player'] for p in au}):
+            bl = sorted({(p['session'], p['sample']): p for p in au if p['player'] == pl}.values(), key=lambda p: p['sample'])
+            pcm = [0] * (bl[-1]['sample'] + bl[-1]['n'])
+            for p in bl: pcm[p['sample']:p['sample'] + p['n']] = adpcm_decode(p['data'], p['n'], p['pred'], p['index'])
+            d = struct.pack('<%dh' % len(pcm), *pcm)
+            with open(os.path.join(out, f'p{pl}.wav'), 'wb') as f:
+                f.write(b'RIFF' + struct.pack('<I', 36 + len(d)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, 1, 1, 16000, 32000, 2, 16) + b'data' + struct.pack('<I', len(d)) + d)
+            print(f'wrote {os.path.join(out, f"p{pl}.wav")} ({len(pcm) / 16000:.1f} s)')
+    s = [x for p in pk if p['kind'] == 2 for x in p['samples']]
+    print(f'{len(pk)} packets, {ns} samples' + (f', ticks {s[0][0]}..{s[-1][0]}' if s else ''))

@@ -1,0 +1,8 @@
+LIBRARY ws2_32.dll
+EXPORTS
+WSAStartup@8
+socket@12
+setsockopt@20
+ioctlsocket@12
+sendto@24
+closesocket@4

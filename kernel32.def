@@ -1,0 +1,18 @@
+LIBRARY kernel32.dll
+EXPORTS
+VirtualProtect@16
+GetTickCount@0
+GetLocalTime@4
+GetModuleFileNameA@12
+CreateDirectoryA@8
+CreateFileA@28
+WriteFile@20
+CloseHandle@4
+LoadLibraryA@4
+GetProcAddress@8
+CreateThread@24
+CreateEventA@16
+WaitForSingleObject@8
+Sleep@4
+GetPrivateProfileIntA@16
+GetPrivateProfileStringA@24
