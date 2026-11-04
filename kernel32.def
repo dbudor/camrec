@@ -16,3 +16,4 @@ WaitForSingleObject@8
 Sleep@4
 GetPrivateProfileIntA@16
 GetPrivateProfileStringA@24
+WritePrivateProfileStringA@16

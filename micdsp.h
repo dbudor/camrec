@@ -20,7 +20,8 @@ typedef int s32;
 #define MIC_BLOCK (MIC_FRAME * MIC_BLOCK_FRAMES)   // 100 ms = one audio packet = one waveIn buffer
 #define MIC_PREROLL 10                      // frames kept before the gate opens (200 ms: word onsets)
 #define MIC_HANG 30                         // frames the gate stays open after the voice drops (600 ms)
-#define MIC_GATE_MIN 120                    // mean |sample| below this is never speech (about -49 dBFS)
+#define MIC_GATE_MIN 40                     // mean |sample| below this is never speech (about -58 dBFS: some
+                                            // headsets deliver speech at -50 dBFS)
 
 // ---- IMA ADPCM
 static const s16 ima_step[89] = {
@@ -95,5 +96,155 @@ static MqSlot *mq_peek(Mq *q) {
   return s;
 }
 static void mq_pop(Mq *q) { MQ_BARRIER(); q->tail = q->tail + 1; }
+
+// ---- Kmečometar (the game lobby): how worked up the speaker sounds against their own normal, as the replay viewer's
+// voice.js measures it (frameIntensity, the Kurčometar's kmečanje): 40 ms frames at 4 kHz, the pitch by normalised
+// autocorrelation (70..450 Hz), the loudness in dB; per voiced frame R = (semitones over their median / their spread
+// (MAD) + dB over their median / its spread) / 2, the medians and spreads over everything they said since the
+// microphone opened. Only frames the voice gate passes count (a recording keeps only those). Shown: R now (the
+// largest |R| of the last 120 ms) and the kmečanje of the last minute, Σ R (cut at ±2; below 0 at half) × 0.04 s a
+// minute. Plain C floats (x87 on the plugin's i486 build), no libm; every index is clamped.
+#define KM_RATE 4000
+#define KM_DEC (MIC_RATE / KM_RATE)
+#define KM_N 160                            // 40 ms
+#define KM_LAG_MIN 8                        // 4000 / 450 Hz
+#define KM_LAG_MAX 58                       // 4000 / 70 Hz
+#define KM_TAPS 31
+#define KM_BINS 256                         // histograms: semitones 0.25 st from 60 (33 Hz); dB 0.5 dB from -110
+#define KM_ST0 60.0f
+#define KM_DB0 (-110.0f)
+#define KM_BASE 125                         // voiced frames (5 s of speech) before R is shown
+#define KM_MIN_FRAMES 1500                  // a minute of frames
+static const float km_taps[KM_TAPS] = {    // windowed sinc low-pass, 1.6 kHz at 16 kHz (voice.js TAPS)
+  0.0000000f, 0.0012014f, 0.0027843f, 0.0042273f, 0.0039428f, -0.0000000f, -0.0082568f, -0.0185832f, -0.0253898f,
+  -0.0212353f, 0.0000000f, 0.0395881f, 0.0918889f, 0.1450991f, 0.1849029f, 0.1996607f, 0.1849029f, 0.1450991f,
+  0.0918889f, 0.0395881f, 0.0000000f, -0.0212353f, -0.0253898f, -0.0185832f, -0.0082568f, -0.0000000f, 0.0039428f,
+  0.0042273f, 0.0027843f, 0.0012014f, 0.0000000f};
+typedef struct {
+  float hist[KM_TAPS]; u32 hn;             // last 16 kHz samples (ring), count
+  float x[KM_N + KM_LAG_MAX]; u32 xn;      // 4 kHz samples of the frame being filled
+  u32 hst[KM_BINS], hdb[KM_BINS], nvoiced; // every voiced frame so far
+  float mst, sst, mdb, sdb, m0;            // medians / spreads (m0: of the raw pitch, for octave folds)
+  u32 stats_at;                            // nvoiced when they were taken
+  s16 contrib[KM_MIN_FRAMES]; u32 frames; s32 sum;   // per frame of the last minute: R × 1000 as it counts
+  float live[3];                           // |R|-largest of the last frames (0 unvoiced)
+  int gate;                                // the voice gate's state for the samples coming in
+} Kmec;
+
+static float km_abs(float v) { return v < 0 ? -v : v; }
+static float km_sqrt(float v) {            // Newton from a bit-level guess (no libm)
+  if (!(v > 0)) return 0;
+  union { float f; u32 i; } u; u.f = v; u.i = (u.i >> 1) + 0x1fc00000u;
+  float r = u.f;
+  for (int k = 0; k < 4; k++) r = 0.5f * (r + v / r);
+  return r;
+}
+static float km_log2(float v) {            // v > 0; atanh series on the mantissa, error < 1e-5
+  union { float f; u32 i; } u; u.f = v;
+  s32 e = (s32)((u.i >> 23) & 0xff) - 127;
+  u.i = (u.i & 0x7fffffu) | 0x3f800000u;   // 1 <= m < 2
+  float t = (u.f - 1) / (u.f + 1), t2 = t * t;
+  return (float)e + 2.8853900818f * t * (1 + t2 * (1.0f / 3 + t2 * (1.0f / 5 + t2 * (1.0f / 7 + t2 / 9))));
+}
+static u32 km_bin(float v, float lo, float per) {   // histogram bin, clamped (NaN -> 0)
+  float b = (v - lo) * per;
+  if (!(b >= 0)) return 0;
+  if (b > KM_BINS - 1) return KM_BINS - 1;
+  return (u32)b;
+}
+static u32 km_median_bin(const u32 *h, u32 n) {    // the bin holding the median of n counts
+  u32 c = 0, half = (n + 1) / 2;
+  for (u32 b = 0; b < KM_BINS; b++) { c += h[b]; if (c >= half) return b; }
+  return KM_BINS - 1;
+}
+static float km_mad(const u32 *h, u32 n, u32 mb, float per) {   // 1.4826 × the median distance from bin mb
+  u32 c = 0, half = (n + 1) / 2;
+  for (u32 d = 0; d < KM_BINS; d++) {
+    if (mb >= d) c += h[mb - d];
+    if (d && mb + d < KM_BINS) c += h[mb + d];
+    if (c >= half) return 1.4826f * (float)d / per;
+  }
+  return 1.4826f * KM_BINS / per;
+}
+static void km_reset(Kmec *k) {
+  u8 *p = (u8 *)k; for (u32 i = 0; i < sizeof *k; i++) p[i] = 0;
+}
+static void km_stats(Kmec *k) {
+  u32 n = k->nvoiced; static u32 fold[KM_BINS];
+  k->m0 = KM_ST0 + ((float)km_median_bin(k->hst, n) + 0.5f) / 4;
+  for (u32 b = 0; b < KM_BINS; b++) fold[b] = 0;
+  for (u32 b = 0; b < KM_BINS; b++) {      // octave errors folded towards the median (1.7× = 9.19 st, 0.6× = -8.84 st)
+    float st = KM_ST0 + ((float)b + 0.5f) / 4;
+    u32 to = st > k->m0 + 9.19f && b >= 48 ? b - 48 : st < k->m0 - 8.84f && b + 48 < KM_BINS ? b + 48 : b;
+    fold[to] += k->hst[b];
+  }
+  u32 ms = km_median_bin(fold, n), md = km_median_bin(k->hdb, n);
+  k->mst = KM_ST0 + ((float)ms + 0.5f) / 4; k->sst = km_mad(fold, n, ms, 4); if (k->sst < 0.5f) k->sst = 0.5f;
+  k->mdb = KM_DB0 + ((float)md + 0.5f) / 2; k->sdb = km_mad(k->hdb, n, md, 2); if (k->sdb < 1) k->sdb = 1;
+  k->stats_at = n;
+}
+// one 40 ms frame of k->x: its R (or 0 unvoiced / gate closed / no baseline yet) into the minute and the live value
+static void km_frame(Kmec *k) {
+  const float *x = k->x;
+  float e0 = 0, f0 = 0;
+  for (u32 n = 0; n < KM_N; n++) e0 += x[n] * x[n];
+  if (e0 > 1e-9f && k->gate) {
+    float r[KM_LAG_MAX + 2], el = 0, best = 0;
+    for (u32 n = 0; n < KM_N; n++) el += x[KM_LAG_MIN + n] * x[KM_LAG_MIN + n];
+    for (u32 L = KM_LAG_MIN; L <= KM_LAG_MAX; L++) {
+      if (L > KM_LAG_MIN) { float a = x[L - 1], b = x[L + KM_N - 1]; el += b * b - a * a; }
+      float c = 0; for (u32 n = 0; n < KM_N; n++) c += x[n] * x[n + L];
+      r[L] = el > 0 ? c / km_sqrt(e0 * el) : 0;
+      if (r[L] > best) best = r[L];
+    }
+    if (best >= 0.7f)   // the shortest lag that is a local peak near the best (no octave-down picks)
+      for (u32 L = KM_LAG_MIN + 1; L < KM_LAG_MAX; L++) if (r[L] >= 0.8f * best && r[L] >= r[L - 1] && r[L] >= r[L + 1]) {
+        float a = r[L - 1], b = r[L], c = r[L + 1], d = a - 2 * b + c, off = d < 0 ? 0.5f * (a - c) / d : 0;
+        f0 = KM_RATE / ((float)L + off); break;
+      }
+  }
+  float R = 0; s32 cv = 0;
+  if (f0 > 0) {
+    float st = 12 * km_log2(f0), db = 3.0103f * km_log2(e0 / KM_N + 1e-12f);   // 10 log10
+    k->hst[km_bin(st, KM_ST0, 4)]++; k->hdb[km_bin(db, KM_DB0, 2)]++; k->nvoiced++;
+    if (k->nvoiced >= KM_BASE) {
+      if (k->nvoiced - k->stats_at >= 25 || k->stats_at < KM_BASE) km_stats(k);   // a second of speech: new medians
+      if (st > k->m0 + 9.19f) st -= 12; else if (st < k->m0 - 8.84f) st += 12;
+      R = ((st - k->mst) / k->sst + (db - k->mdb) / k->sdb) / 2;
+      if (!(R == R)) R = 0;
+      float c = R > 2 ? 2 : R < -2 ? -2 : R; if (c < 0) c /= 2;
+      cv = (s32)(c * 1000);
+    }
+  }
+  u32 i = k->frames % KM_MIN_FRAMES;
+  k->sum += cv - k->contrib[i]; k->contrib[i] = (s16)cv; k->frames++;
+  k->live[2] = k->live[1]; k->live[1] = k->live[0]; k->live[0] = R;
+}
+// 16 kHz samples in; gate = the voice gate's verdict for them
+static void km_feed(Kmec *k, const s16 *in, u32 n, int gate) {
+  k->gate = gate;
+  for (u32 i = 0; i < n; i++) {
+    k->hist[k->hn % KM_TAPS] = in[i] * (1.0f / 32768); k->hn++;
+    if (k->hn % KM_DEC || k->hn < KM_TAPS) continue;
+    float s = 0; for (u32 t = 0; t < KM_TAPS; t++) s += km_taps[t] * k->hist[(k->hn + t) % KM_TAPS];
+    if (k->xn < KM_N + KM_LAG_MAX) k->x[k->xn++] = s;
+    if (k->xn == KM_N + KM_LAG_MAX) {   // a frame: analyse, keep the tail its lags reach into
+      km_frame(k);
+      for (u32 j = 0; j < KM_LAG_MAX; j++) k->x[j] = k->x[KM_N + j];
+      k->xn = KM_LAG_MAX;
+    }
+  }
+}
+// Results: *cal 0..100 (% of the speech the baseline needs; 100 = ready), *live R now × 100, *minute the last
+// minute's kmečanje (R·s a minute) × 100 (over the time so far when under a minute; 0 before 10 s)
+static void km_read(const Kmec *k, u32 *cal, s32 *live, s32 *minute) {
+  u32 c = k->nvoiced * 100 / KM_BASE; *cal = c > 100 ? 100 : c;
+  float b = k->live[0]; for (u32 j = 1; j < 3; j++) if (km_abs(k->live[j]) > km_abs(b)) b = k->live[j];
+  if (b > 9.99f) b = 9.99f; else if (b < -9.99f) b = -9.99f;
+  *live = (s32)(b * 100);
+  u32 fr = k->frames < KM_MIN_FRAMES ? k->frames : KM_MIN_FRAMES;
+  // sum: R × 1000 per 40 ms frame -> R·s = sum × 0.04 / 1000; a minute = fr × 0.04 / 60
+  *minute = fr >= 250 ? (s32)((float)k->sum * 6.0f / (float)fr) : 0;
+}
 
 #endif

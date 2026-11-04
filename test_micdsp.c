@@ -3,6 +3,8 @@
 // - ADPCM: encode -> decode (the reference IMA decoder, as camrec.js does it) keeps speech-like signals (SNR);
 // - gate: closed on silence and steady noise, opens on speech bursts (with the hang), stays open through a long
 //   sentence, never opens on a muted (all-zero) microphone;
+// - Kmecometar: the pitch of a voice-like tone, R near 0 in the speaker's normal voice, above 1 when higher and
+//   louder, below 0 when lower and quieter; nothing on silence, steady hum or noise; finite and bounded on garbage;
 // - queue: a producer and a consumer thread pass 2 million packets of random sizes, none lost, reordered or torn;
 //   a full queue refuses (the plugin drops) instead of overwriting.
 #include <math.h>
@@ -130,8 +132,83 @@ static void test_queue(void) {
   printf("queue: %u packets passed between threads (producer found it full %zu times)\n", PACKETS, (size_t)full);
 }
 
+// a voice-like tone: harmonics of f0 (falling 1/k), a little vibrato and noise, in 20 ms frames through the gate
+static Kmec km; static Gate kg; static double kph; static u32 kseed = 7;
+static void km_say(double f0, double amp, double secs) {
+  s16 b[MIC_FRAME];
+  for (u32 f = 0; f < (u32)(secs * 50); f++) {
+    for (u32 i = 0; i < MIC_FRAME; i++) {
+      double v = 0, ff = f0 * (1 + 0.02 * sin(kph * 0.03 / f0));
+      kph += 2 * M_PI * ff / MIC_RATE;
+      for (int k = 1; k <= 12 && k * ff < 3500; k++) v += sin(k * kph) / k;
+      kseed = kseed * 1103515245u + 12345u;
+      v = amp * v + (double)((kseed >> 16) & 0xff) - 128;
+      b[i] = (s16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+    }
+    km_feed(&km, b, MIC_FRAME, gate_feed(&kg, frame_level(b, MIC_FRAME)));
+  }
+}
+static void km_quiet(double secs) {   // pauses between sentences (the gate closes)
+  s16 b[MIC_FRAME];
+  for (u32 f = 0; f < (u32)(secs * 50); f++) {
+    for (u32 i = 0; i < MIC_FRAME; i++) { kseed = kseed * 1103515245u + 12345u; b[i] = (s16)(((kseed >> 16) & 0x3f) - 32); }
+    km_feed(&km, b, MIC_FRAME, gate_feed(&kg, frame_level(b, MIC_FRAME)));
+  }
+}
+static void test_kmec(void) {
+  u32 cal; s32 live, minute;
+  km_reset(&km); memset(&kg, 0, sizeof kg);
+  km_quiet(2);
+  CHECK(km.nvoiced == 0, "kmec: %u voiced frames in background noise", km.nvoiced);
+  for (int i = 0; i < 6; i++) { km_say(130 + 4 * (i % 3), 900, 2); km_quiet(0.6); }   // normal talk
+  km_say(134, 900, 1);
+  km_read(&km, &cal, &live, &minute);
+  double med = pow(2, km.mst / 12);
+  printf("kmec: normal voice: %u voiced frames, median pitch %.1f Hz (spread %.2f st), %.1f dB (spread %.2f), cal %u, R %+.2f, minute %+.2f\n",
+    km.nvoiced, med, km.sst, km.mdb, km.sdb, cal, live / 100.0, minute / 100.0);
+  CHECK(cal == 100, "kmec: not calibrated after 12 s of speech (%u%%)", cal);
+  CHECK(med > 125 && med < 140, "kmec: median pitch %.1f Hz, said 130..138", med);
+  CHECK(live > -100 && live < 100, "kmec: normal voice R %+.2f", live / 100.0);
+  km_say(185, 3500, 1.5);   // worked up: higher, louder
+  km_read(&km, &cal, &live, &minute);
+  printf("kmec: worked up: R %+.2f, minute %+.2f\n", live / 100.0, minute / 100.0);
+  CHECK(live > 150, "kmec: higher and louder gives R %+.2f", live / 100.0);
+  s32 up = minute;
+  km_say(110, 300, 1.5);    // calm: lower, quieter
+  km_read(&km, &cal, &live, &minute);
+  printf("kmec: calm: R %+.2f, minute %+.2f\n", live / 100.0, minute / 100.0);
+  CHECK(live < -50, "kmec: lower and quieter gives R %+.2f", live / 100.0);
+  CHECK(up > 0 && minute < up, "kmec: minute %+.2f then %+.2f", up / 100.0, minute / 100.0);
+  // silence, a steady 100 Hz hum, white noise: nothing voiced
+  const char *what[3] = {"silence", "hum", "noise"};
+  for (int w = 0; w < 3; w++) {
+    km_reset(&km); memset(&kg, 0, sizeof kg);
+    s16 b[MIC_FRAME]; static double ph;
+    for (u32 f = 0; f < 1000; f++) {
+      for (u32 i = 0; i < MIC_FRAME; i++) {
+        kseed = kseed * 1103515245u + 12345u;
+        ph += 2 * M_PI * 100 / MIC_RATE;
+        b[i] = w == 0 ? 0 : w == 1 ? (s16)(3000 * sin(ph) + 1000 * sin(3 * ph)) : (s16)((s32)((kseed >> 16) & 0x1fff) - 4096);
+      }
+      km_feed(&km, b, MIC_FRAME, gate_feed(&kg, frame_level(b, MIC_FRAME)));
+    }
+    km_read(&km, &cal, &live, &minute);
+    CHECK(km.nvoiced < 5 && live == 0 && minute == 0, "kmec: %s gives %u voiced frames, R %d, minute %d", what[w], km.nvoiced, live, minute);
+  }
+  // garbage (full-scale square waves, random, odd lengths, gate forced open): finite, bounded
+  km_reset(&km);
+  for (u32 f = 0; f < 20000; f++) {
+    s16 b[MIC_FRAME + 7]; u32 n = 1 + (f * 37) % (MIC_FRAME + 7);
+    for (u32 i = 0; i < n; i++) { kseed = kseed * 1103515245u + 12345u; b[i] = f % 3 == 0 ? (s16)(i & 8 ? 32767 : -32768) : (s16)(kseed >> 16); }
+    km_feed(&km, b, n, 1);
+    km_read(&km, &cal, &live, &minute);
+    if (!(live >= -999 && live <= 999 && minute >= -100 && minute <= 200 && cal <= 100)) { CHECK(0, "kmec: garbage gives R %d minute %d cal %u", live, minute, cal); break; }
+  }
+  for (u32 i = 0; i < KM_TAPS; i++) CHECK(km.hist[i] == km.hist[i], "kmec: NaN in the filter");
+}
+
 int main(void) {
-  test_adpcm(); test_gate(); test_queue();
+  test_adpcm(); test_gate(); test_kmec(); test_queue();
   printf(failures ? "%d failure(s)\n" : "all ok\n", failures);
   return failures != 0;
 }

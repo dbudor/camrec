@@ -7,8 +7,11 @@
 // (format: README.md) two ways:
 //   - UDP broadcast to port 34755, so a capture of the game (pcap) holds every player's camera;
 //   - camrec\YYYYMMDD-HHMMSS-pN.w2c in the game folder, the same packets with a u16 length before each.
+// It also notes the input Game_Run takes from the game's input queue (key presses and releases with the typed
+// character, mouse buttons and double clicks: the call to Ui_GetInputEvent at 0x41c763) and when the drag box
+// goes up and down (g_DragStart / g_DragState), as input packets.
 // Read-only towards the game: nothing it does reaches the sim or the game's own network traffic.
-// The game ends where Game_Run returns (its only call, 0x42a4ce). Both hooks keep the call target they replace,
+// The game ends where Game_Run returns (its only call, 0x42a4ce). The hooks keep the call target they replace,
 // so other plugins hooking the same calls still run.
 //
 // Microphone (multiplayer games, camrec.ini `mic=1`): a thread of its own records 16 kHz mono through winmm
@@ -17,6 +20,11 @@
 // a bounded number per pass. The game thread never calls winmm and never waits on the microphone (except at most
 // MIC_JOIN_MS at the end of a game). Anything failing (no winmm, no device, no thread, queue full) leaves the
 // microphone off or drops audio; the cameras go on.
+//
+// Game lobby (multiplayer chat room, ChatRoom_Run): the microphone thread runs in "monitor" mode (level only, nothing
+// encoded or sent); the lobby shows the device it uses and a level meter, F6 picks the next device (Windows default,
+// then each device) and saves it to camrec.ini. Drawn from the lobby's idle callback into a free rectangle of the
+// lobby dialog's own surface (checked against every control and the surface size; nothing is drawn otherwise).
 //
 // Freestanding C (no CRT, no headers): builds with MinGW (Makefile) or clang + lld (build.sh).
 
@@ -27,6 +35,7 @@ typedef short s16;
 typedef int s32;
 #define MICDSP_TYPES
 #include "micdsp.h"
+int _fltused;   // the MSVC-target compiler references it from float code (micdsp.h Kmecometar); no CRT here
 
 #define WINAPI __attribute__((stdcall))
 #define IMPORT __declspec(dllimport)
@@ -51,6 +60,7 @@ IMPORT u32 WINAPI WaitForSingleObject(void *h, u32 ms);
 IMPORT void WINAPI Sleep(u32 ms);
 IMPORT u32 WINAPI GetPrivateProfileIntA(const char *app, const char *key, int def, const char *file);
 IMPORT u32 WINAPI GetPrivateProfileStringA(const char *app, const char *key, const char *def, char *out, u32 n, const char *file);
+IMPORT int WINAPI WritePrivateProfileStringA(const char *app, const char *key, const char *val, const char *file);
 IMPORT int WINAPI WSAStartup(u16 version, void *data);
 IMPORT u32 WINAPI socket(int af, int type, int proto);
 IMPORT int WINAPI setsockopt(u32 s, int level, int name, const void *val, int len);
@@ -84,18 +94,40 @@ IMPORT int WINAPI closesocket(u32 s);
 #define A_MinimapRect 0x49f548u      // s16[4]
 #define CALL_LOOP 0x420efdu          // Game_Run main loop: call Ui_AnimateResourceCounters
 #define CALL_RUN 0x42a4ceu           // the call to Game_Run
+#define CALL_GETEVENT 0x41c763u      // Ui_PumpInputEvent (Game_Run's input, one event per pass): call Ui_GetInputEvent
+#define A_KeyDownBits 0x4d6b20u      // u32[8]: a bit per virtual key held (Shift 0x10, Ctrl 0x11, Alt 0x12)
+#define A_DragStart 0x4c0ab8u        // s16[2]: screen point the drag box started at (Ui_BeginDragSelect)
+#define A_DragShift 0x4c0ac8u        // u16: Shift was held when it started (adds to the selection)
+#define A_Dragging 0x4c0acau         // u8: the drag box is up (from the first move after the press; Ui_UpdateDragBox)
 #define FN_ShowMessageTimed 0x42cd00u   // cdecl (const char *text, u32 ms; 0 = 7 s): the game's message lines
 #define A_MapMsgLines 0x4b3f88u      // char *[12]: MapMsg_Init 0x42c9b0 (Game_InitScenario) .. MapMsg_Free (Game_EndScenario)
-#define A_MapMsgFont 0x4d4fe0u       // the font Ui_AddMessageLine selects
+#define A_MapMsgFont 0x4d4fe0u       // the font Ui_AddMessageLine selects (g_FontSmall: also the dialogs' font)
+// game lobby (ChatRoom_Run 0x413f80, its only call 0x44f814 in Title_RunIpxChatLoop)
+#define CALL_CHATROOM 0x44f814u
+#define IMM_LOBBY_PROC 0x41429fu      // push 0x415640 (Lobby_DlgProc) -> Ui_DialogRunModal
+#define IMM_LOBBY_IDLE 0x4142acu      // mov [g_UiIdleCallback], 0x4144e0 (ChatRoom_Idle)
+#define A_ChatRoomDlg 0x4ad974u       // g_ChatRoom_Dlg
+#define A_DrawTarget 0x4d5008u        // g_DrawTarget: {s16 pitch, s16 h, u8 *pixels}
+#define A_ViewportFlags 0x4d48a9u     // g_Viewports[i] (20 bytes each) +1: | 2 = copy to the screen
+#define A_PlayerColorIdx 0x4a48ccu    // u8[8] palette index of each player colour
+#define FN_FontGetCurrent 0x486bc0u   // () -> font
+#define FN_FontSetCurrent 0x486bd0u   // (font)
+#define FN_FontSetColor 0x486c50u     // (char style): 2 = the dialogs' text colour
+#define FN_FontTextWidth 0x486ad0u    // (text) -> pixels
+#define FN_FontDrawText 0x486e60u     // (x, y, text) on g_DrawTarget
+#define FN_BlitRect 0x4887b0u         // (x, y, src image {w, h, pixels}, src rect {x, y, w, h}) clipped
 
 // ---- packet format (README.md)
-enum { K_START = 1, K_SAMPLES = 2, K_END = 3, K_MICINFO = 4, K_AUDIO = 5 };
+enum { K_START = 1, K_SAMPLES = 2, K_END = 3, K_MICINFO = 4, K_AUDIO = 5, K_INPUT = 6 };
 #define HDR 16
 #define SAMPLE 12
 #define MAX_SAMPLES 100
 #define FLUSH_MS 200        // samples packet at least this often while something moves
 #define START_MS 5000       // header repeated (a capture may begin late, UDP may drop it)
 #define MIN_GAP_MS 8        // at most ~120 samples per second
+#define INPUT 12            // input event: keys, mouse buttons, drag box
+#define MAX_INPUT 64
+enum { IN_DRAG_START = 32, IN_DRAG_END = 33 };   // (below: the game's own event types, 0 key down .. 9 right double)
 
 static int active;
 static u32 session, seq;
@@ -104,6 +136,9 @@ static u32 sock = INVALID_SOCK;
 static int wsa_ok;
 static u8 pkt[HDR + 4 + MAX_SAMPLES * SAMPLE];
 static u32 nsamples;
+static u8 ipkt[HDR + 4 + MAX_INPUT * INPUT];
+static u32 ninput, iflush_ms;
+static u8 last_drag;
 static u32 tick_last, tick_ms, sample_ms, flush_ms, start_ms, begin_ms;
 static int have_last;
 static u8 last_vx, last_vy;
@@ -153,7 +188,8 @@ static const char ini_template[] =
   "[camrec]\r\n"
   "; 1 = record your microphone during multiplayer games (for the replay viewer), 0 = do not\r\n"
   "mic=1\r\n"
-  "; part of the microphone's name (see camrec\\mic-devices.txt); empty = the Windows default recording device\r\n"
+  "; the microphone's name, or a part of it (see camrec\\mic-devices.txt); empty = the Windows default recording\r\n"
+  "; device. F6 in the game lobby picks the next device and writes it here.\r\n"
   "mic_device=\r\n"
   "; 1 = also send your voice over the LAN (a capture of the game then holds everyone's), 0 = only to the file\r\n"
   "mic_broadcast=1\r\n"
@@ -228,6 +264,19 @@ static Mq mq;                                   // mic thread -> main loop
 static void *mic_thread;                        // handle while a thread exists (also one that did not stop in time)
 static volatile u32 mic_stop, mic_state, mic_flags, mic_peak, mic_blocks, mic_drops;
 static char mic_name[32];                       // written by the thread before it sets MS_RECORDING
+// lobby: monitor mode and device choice (main thread writes mic_sel / mic_reopen; the thread the rest)
+#define DEV_MAX 16
+#define DEV_DEFAULT 0xffffffffu                 // WAVE_MAPPER: the Windows default recording device
+#define DEV_BY_NAME 0xfffffffeu                 // camrec.ini mic_device
+static volatile u32 mic_monitor;                // 1: level only (lobby), nothing encoded or queued
+static volatile u32 mic_level;                  // largest |sample| of the last buffer (monitor mode)
+static Kmec mic_km; static Gate mic_km_gate;    // the lobby's Kmečometar (thread-private)
+static volatile u32 mic_km_cal;                 // its results for the lobby line (micdsp.h km_read)
+static volatile s32 mic_km_live, mic_km_min;
+static char mic_devs[DEV_MAX][32];              // device names, written once per thread, then mic_ndevs published
+static volatile u32 mic_ndevs, mic_dflt, mic_cur;   // mic_ndevs: ~0 until listed; mic_cur: device in use
+static volatile u32 mic_sel = DEV_BY_NAME, mic_reopen;   // wanted device; bumped to make the thread reopen
+static u32 mic_reopen_seen;
 // thread-private
 static void *mic_h, *mic_ev;
 static WAVEHDR mic_hdr[MIC_BUFS];
@@ -242,6 +291,10 @@ static int mic_seg, mic_seg_first;
 static u8 mic_block[MIC_BLOCK / 2]; static u32 mic_block_n, mic_block_idx; static Adpcm mic_block_st;
 
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int equals_ci(const char *a, const char *b) {
+  while (*a && *b && lower(*a) == lower(*b)) a++, b++;
+  return !*a && !*b;
+}
 static int contains_ci(const char *hay, const char *needle) {
   if (!*needle) return 0;
   for (; *hay; hay++) { const char *a = hay, *b = needle; while (*a && *b && lower(*a) == lower(*b)) a++, b++; if (!*b) return 1; }
@@ -304,10 +357,18 @@ static int mic_open(void) {
   if (!winmm_load()) { mic_state = MS_UNAVAILABLE; return 0; }
   u32 n = wi.getNumDevs(), dev = 0xffffffffu /*WAVE_MAPPER*/, flags = 0x50000u /*CALLBACK_EVENT*/, dflt = 0xffffffffu, st = 0;
   if (wi.message && wi.message((void *)0xffffffffu, 0x2015 /*DRVM_MAPPER_PREFERRED_GET*/, (u32)&dflt, (u32)&st) != 0) dflt = 0xffffffffu;
-  for (u32 i = 0; i < n && i < 64 && cfg_mic_device[0]; i++) {
-    char nm[32]; dev_name(i, nm);
-    if (contains_ci(nm, cfg_mic_device)) { dev = i; flags |= 4 /*WAVE_MAPPED: convert the format for that device*/; break; }
+  if (mic_ndevs == 0xffffffffu) {   // the device list for the lobby, once per thread (the main thread reads it after this)
+    u32 k = n < DEV_MAX ? n : DEV_MAX;
+    for (u32 i = 0; i < k; i++) dev_name(i, mic_devs[i]);
+    mic_dflt = dflt; MQ_BARRIER(); mic_ndevs = k;
   }
+  u32 sel = mic_sel;
+  if (sel == DEV_BY_NAME && cfg_mic_device[0]) {   // camrec.ini: the device with that name, else the first containing it
+    for (u32 i = 0; i < n && i < 64 && dev == 0xffffffffu; i++) { char nm[32]; dev_name(i, nm); if (equals_ci(nm, cfg_mic_device)) dev = i; }
+    for (u32 i = 0; i < n && i < 64 && dev == 0xffffffffu; i++) { char nm[32]; dev_name(i, nm); if (contains_ci(nm, cfg_mic_device)) dev = i; }
+  } else if (sel != DEV_BY_NAME && sel != DEV_DEFAULT && sel < n) dev = sel;
+  if (dev != 0xffffffffu) flags |= 4 /*WAVE_MAPPED: convert the format for that device*/;
+  mic_cur = dev;
   if (!mic_listed) { mic_listed = 1; write_device_list(dev != 0xffffffffu ? dev : dflt, dflt); }
   if (!n) { mic_state = MS_NO_DEVICE; return 0; }
   u8 fmt[18];   // WAVEFORMATEX: PCM, mono, 16 kHz, 16-bit
@@ -387,6 +448,7 @@ static void mic_samples_in(const s16 *x, u32 n) {
   }
   mic_samples += n;
 }
+static void mic_km_reset(void) { km_reset(&mic_km); zero((u8 *)&mic_km_gate, sizeof mic_km_gate); mic_km_cal = 0; mic_km_live = 0; mic_km_min = 0; }
 // Finished buffers, in order: samples in, clock point, back to the driver. 0 = the device failed.
 static int mic_harvest(void) {
   u32 now = GetTickCount();
@@ -397,7 +459,18 @@ static int mic_harvest(void) {
     // clock point first (the blocks these samples finish are stamped with it): this buffer's last sample ~ now
     mic_off[mic_noff++ & 31] = (s32)((now - mic_base_ms) * 16u - (mic_samples + n));
     if (mic_noff > 64) mic_noff = 32 + (mic_noff & 31);
-    mic_samples_in(mic_buf[mic_next], n);
+    if (mic_monitor) {   // lobby meter: the buffer's largest |sample|
+      u32 m = 0; const s16 *x = mic_buf[mic_next];
+      for (u32 i = 0; i < n; i++) { s32 v = x[i] < 0 ? -(s32)x[i] : x[i]; if ((u32)v > m) m = (u32)v; }
+      mic_level = m;
+      for (u32 i = 0; i < n; i += MIC_FRAME) {   // Kmečometar: 20 ms at a time, behind the voice gate
+        u32 k = n - i < MIC_FRAME ? n - i : MIC_FRAME;
+        int open = k == MIC_FRAME ? gate_feed(&mic_km_gate, frame_level(x + i, k)) : mic_km_gate.open;
+        km_feed(&mic_km, x + i, k, open);
+      }
+      u32 cal; s32 live, minute; km_read(&mic_km, &cal, &live, &minute);
+      mic_km_live = live; mic_km_min = minute; MQ_BARRIER(); mic_km_cal = cal;
+    } else mic_samples_in(mic_buf[mic_next], n);
     h->flags &= ~1u; h->recorded = 0;
     if (wi.add(mic_h, h, sizeof *h) != 0) return 0;
     mic_next = (mic_next + 1) % MIC_BUFS; mic_last_buf_ms = now;
@@ -411,11 +484,14 @@ EXPORT int camrec_mic_step(void) {
     if (mic_open()) mic_phase = 1;
     else { mic_phase = 2; mic_retry_at = GetTickCount() + MIC_RETRY_MS; if (mic_state == MS_UNAVAILABLE) return 1; }
   } else if (mic_phase == 1) {   // record
-    if (!mic_harvest()) {
+    if (mic_reopen != mic_reopen_seen) {   // the lobby picked another device
+      mic_reopen_seen = mic_reopen; mic_close(); mic_state = MS_STARTING; mic_level = 0; mic_phase = 0;
+      mic_km_reset();   // another voice path: a new baseline
+    } else if (!mic_harvest()) {
       if (mic_seg) { mic_block_flush(1); mic_seg = 0; }
       mic_close(); mic_state = MS_LOST; mic_phase = 2; mic_retry_at = GetTickCount() + MIC_RETRY_MS;
     }
-  } else if ((s32)(GetTickCount() - mic_retry_at) >= 0) mic_phase = 0;   // retry
+  } else if ((s32)(GetTickCount() - mic_retry_at) >= 0 || mic_reopen != mic_reopen_seen) { mic_reopen_seen = mic_reopen; mic_phase = 0; }   // retry
   return 0;
 }
 static u32 WINAPI mic_main(void *arg) {
@@ -423,11 +499,16 @@ static u32 WINAPI mic_main(void *arg) {
   while (!camrec_mic_step()) { if (mic_phase == 1 && mic_ev) WaitForSingleObject(mic_ev, 100); else Sleep(100); }
   return 0;
 }
-static void mic_begin(void) {
+// Starts the thread: monitor = 1 in the lobby (level only), 0 in a game (records).
+static void mic_stop_thread(void);
+static void mic_start(u32 monitor) {
+  if (mic_thread && mic_monitor && !monitor) mic_stop_thread();   // a lobby's meter thread still running: end it first
   if (mic_thread && WaitForSingleObject(mic_thread, 0) == 0) { CloseHandle(mic_thread); mic_thread = 0; }
   mic_flags = (cfg_mic_gate ? MIC_FLAG_GATE : 0) | (cfg_mic_bcast ? MIC_FLAG_BCAST : 0);
   if (!cfg_mic || !G8(A_IsMultiplayer)) { if (!mic_thread) mic_state = MS_OFF; return; }
-  if (mic_thread) { mic_state = MS_UNAVAILABLE; return; }   // last game's thread never stopped: leave it alone
+  if (mic_thread) { mic_state = MS_UNAVAILABLE; return; }   // an earlier thread never stopped: leave it alone
+  mic_monitor = monitor; mic_level = 0; mic_km_reset(); mic_ndevs = 0xffffffffu; mic_cur = DEV_DEFAULT; mic_reopen_seen = mic_reopen;
+  if (!monitor) mic_sel = DEV_BY_NAME;   // a game uses camrec.ini (the lobby saved its choice there)
   mq.head = mq.tail = 0;
   mic_stop = 0; mic_phase = 0; mic_listed = 0; mic_peak = 0; mic_blocks = 0; mic_drops = 0; mic_name[0] = 0;
   mic_base_ms = GetTickCount(); mic_samples = 0; mic_noff = 0; mic_frame_n = 0; mic_pre_n = 0; mic_pre_at = 0;
@@ -436,6 +517,13 @@ static void mic_begin(void) {
   u32 id;
   mic_thread = CreateThread(0, 64 * 1024, mic_main, 0, 0, &id);
   if (!mic_thread) mic_state = MS_UNAVAILABLE;
+}
+static void mic_begin(void) { mic_start(0); }
+// Stops the thread (at most MIC_JOIN_MS); one stuck in a driver is left alone (no new one starts until it ends).
+static void mic_stop_thread(void) {
+  if (!mic_thread) return;
+  mic_stop = 1;
+  if (WaitForSingleObject(mic_thread, MIC_JOIN_MS) == 0) { CloseHandle(mic_thread); mic_thread = 0; }
 }
 static void send_micinfo(void);
 static void mic_drain(u32 max) {   // main thread: queued packets out
@@ -448,11 +536,7 @@ static void mic_drain(u32 max) {   // main thread: queued packets out
   }
 }
 static void mic_end(void) {
-  if (mic_thread) {
-    mic_stop = 1;
-    if (WaitForSingleObject(mic_thread, MIC_JOIN_MS) == 0) { CloseHandle(mic_thread); mic_thread = 0; }
-    // else: the thread is stuck in the driver; mic_begin will not start another until it ends
-  }
+  mic_stop_thread();
   mic_drain(MQ_SLOTS);
   send_micinfo();
 }
@@ -516,6 +600,39 @@ static void flush(void) {
   flush_ms = GetTickCount();
 }
 
+// ---- input: what the game's input queue hands Game_Run (keys with the typed character, mouse buttons) and the
+// drag box. Read only: the event goes on to the game unchanged.
+static void input_flush(void) {
+  if (!ninput) return;
+  header(ipkt, K_INPUT);
+  put16(ipkt + 16, ninput); put16(ipkt + 18, 0);
+  emit(ipkt, HDR + 4 + ninput * INPUT);
+  ninput = 0;
+  iflush_ms = GetTickCount();
+}
+static void input_add(u32 type, u32 mods, u32 a, u32 b) {
+  if (ninput == MAX_INPUT) input_flush();
+  u32 tick = G32(A_TickCount), now = GetTickCount(), ms = tick == tick_last ? now - tick_ms : 0;
+  u8 *e = ipkt + HDR + 4 + ninput * INPUT;
+  put32(e, tick); put16(e + 4, ms > 0xffff ? 0xffff : ms); e[6] = (u8)type; e[7] = (u8)mods;
+  put16(e + 8, a); put16(e + 10, b);
+  ninput++;
+}
+static u32 mods_held(void) { return G32(A_KeyDownBits) >> 15 & 0x0e; }   // Shift 2, Ctrl 4, Alt 8 (as key events)
+// ev: {u32 type, s16 x, s16 y, u32 0, u8 virtual key, u8 Shift 2 / Ctrl 4 / Alt 8, u8 character, u8 0}
+static void cam_event(const u8 *ev) {
+  u32 type = ev[0] | ev[1] << 8;
+  if (type == 0 || type == 2) input_add(type, ev[13] & 0x0e, ev[12], ev[14]);   // key down / up (no repeats)
+  else if (type >= 4 && type <= 9) input_add(type, mods_held(), ev[4] | ev[5] << 8, ev[6] | ev[7] << 8);
+}
+static void cam_drag(void) {
+  u8 d = G8(A_Dragging) != 0;
+  if (d == last_drag) return;
+  last_drag = d;
+  if (d) input_add(IN_DRAG_START, G16(A_DragShift) ? 2 : 0, G16(A_DragStart), G16(A_DragStart + 2));
+  else input_add(IN_DRAG_END, 0, G16(A_MousePos), G16(A_MousePos + 2));
+}
+
 static void find_game_dir(void) {
   u32 n = GetModuleFileNameA(0, game_dir, 260);
   if (!n || n >= 260) { game_dir[0] = 0; game_dir_len = 0; return; }
@@ -552,11 +669,13 @@ static void open_socket(void) {
   ioctlsocket(sock, (int)0x8004667eu /*FIONBIO*/, &on);
 }
 
+static void lobby_end(void);
 static void cam_begin(void) {
+  lobby_end();   // (the lobby ends before a game starts; in case it did not)
   GetLocalTime(&begin_time);
   begin_rng = G32(A_SyncRngState);
   session = GetTickCount() ^ begin_rng ^ (u32)G8(A_LocalPlayer) << 24;
-  seq = 0; nsamples = 0; have_last = 0; notified = 0;
+  seq = 0; nsamples = 0; have_last = 0; notified = 0; ninput = 0; last_drag = 0;
   tick_last = G32(A_TickCount); tick_ms = begin_ms = GetTickCount();
   th_head = 0; th_note(tick_last, tick_ms);
   find_game_dir();
@@ -571,6 +690,7 @@ static void cam_begin(void) {
 static void cam_end(void) {
   if (!active) return;
   flush();
+  input_flush();
   mic_end();
   u8 p[HDR + 4]; header(p, K_END); put32(p + 16, G32(A_TickCount));
   emit(p, sizeof p);
@@ -596,10 +716,237 @@ static void cam_sample(void) {
     last_vx = vx; last_vy = vy; last_mx = mx; last_my = my;
   }
   if (nsamples == MAX_SAMPLES || (nsamples && now - flush_ms >= FLUSH_MS)) flush();
+  cam_drag();
+  if (ninput && now - iflush_ms >= FLUSH_MS) input_flush();
   mic_drain(8);
   if (now - start_ms >= START_MS) send_start();
   mic_notify(now);
 }
+
+// ---- game lobby: the microphone in use, a level meter, F6 = next device (saved to camrec.ini)
+static int lobby_active;
+static u32 lobby_draw_ms;
+static int lobby_rect_state;                 // 0 not chosen yet, 1 chosen, -1 no free room: draw nothing
+static s16 lobby_x, lobby_y;
+#define LOBBY_W 216
+#define LOBBY_H 44
+#define KM_TEXT_W 92                         // the Kmecometar line: its text, then the bar of R now (+-2)
+static char lobby_shown[160]; static u32 lobby_shown_bar = 0xffffffffu; static s32 lobby_shown_km = 0x7fffffff;
+
+// camrec\lobby.log: what the lobby hooks saw (installed, lobby start, the first draws and why one was skipped),
+// written whole after each entry; a few hundred bytes a lobby, bounded.
+static char llog[3072]; static u32 llog_n, llog_why, llog_idles, llog_draws, llog_dumped;
+static void llog_add(const char *t) { while (*t && llog_n < sizeof llog - 1) llog[llog_n++] = *t++; llog[llog_n] = 0; }
+static void llog_hex(u32 v) { char b[11]; b[0] = '0'; b[1] = 'x'; for (int i = 0; i < 8; i++) b[2 + i] = "0123456789abcdef"[(v >> (28 - 4 * i)) & 15]; b[10] = 0; llog_add(b); }
+static void llog_dec(s32 v) { char b[14], *e = b; if (v < 0) { *e++ = '-'; v = -v; } append_dec(e, (u32)v); llog_add(b); }
+static void llog_flush(void) {
+  if (!game_dir_len) find_game_dir();
+  if (!game_dir_len) return;
+  char path[300]; char *e = append(append(path, game_dir), "camrec"); CreateDirectoryA(path, 0); append(e, "\\lobby.log");
+  void *f = CreateFileA(path, 0x40000000u, 1, 0, 2 /*CREATE_ALWAYS*/, 0x80u, 0);
+  if (f == INVALID_HANDLE) return;
+  u32 w; WriteFile(f, llog, llog_n, &w, 0); CloseHandle(f);
+}
+static void lobby_begin(void) {
+  lobby_active = 0; lobby_rect_state = 0; lobby_shown[0] = 0; lobby_shown_bar = 0xffffffffu; lobby_shown_km = 0x7fffffff;
+  if (!G8(A_IsMultiplayer)) { llog_add("lobby begin: not multiplayer, nothing shown\r\n"); llog_flush(); return; }
+  find_game_dir();
+  read_config();
+  lobby_active = 1;
+  if (cfg_mic) { mic_sel = DEV_BY_NAME; mic_start(1); }
+  llog_add("lobby begin: mic="); llog_dec(cfg_mic); llog_add(" mic thread "); llog_add(mic_thread ? "started" : "none");
+  llog_add(" state "); llog_dec((s32)mic_state); llog_add("\r\n"); llog_why = 0; llog_idles = llog_draws = llog_dumped = 0; llog_flush();
+}
+static void lobby_end(void) {
+  if (!lobby_active) return;
+  lobby_active = 0;
+  llog_add("lobby end: idle calls "); llog_dec((s32)llog_idles); llog_add(", draws "); llog_dec((s32)llog_draws);
+  llog_add(", mic state "); llog_dec((s32)mic_state); llog_add(", devices "); llog_dec((s32)mic_ndevs); llog_add("\r\n"); llog_flush();
+  mic_stop_thread();   // the game starts its own (recording) thread
+}
+
+// F6: the next device after the one in use (Windows default, device 0, 1, ...), saved as camrec.ini mic_device.
+static void lobby_next_device(void) {
+  u32 n = mic_ndevs;
+  if (!cfg_mic || !mic_thread || n == 0xffffffffu || n == 0) return;
+  u32 cur = mic_sel == DEV_BY_NAME ? mic_cur : mic_sel;
+  u32 next = cur == DEV_DEFAULT ? 0 : cur + 1 >= n ? DEV_DEFAULT : cur + 1;
+  mic_sel = next; MQ_BARRIER(); mic_reopen = mic_reopen + 1;
+  if (game_dir_len) {
+    char ini[300], name[32]; append(append(ini, game_dir), "camrec.ini");
+    name[0] = 0; if (next != DEV_DEFAULT) append_n(name, mic_devs[next], 31);
+    WritePrivateProfileStringA("camrec", "mic_device", name, ini);
+    zero((u8 *)cfg_mic_device, sizeof cfg_mic_device); append_n(cfg_mic_device, name, sizeof cfg_mic_device - 1);
+  }
+  lobby_draw_ms = 0;   // redraw now
+}
+
+typedef u32 (*LobbyProc)(void *dlg, u8 *ev);
+static LobbyProc orig_lobby_proc;
+// Lobby_DlgProc in front: F6 (event 0 key down / 1 repeat, byte 12 = virtual key, byte 13 = shift 2 / ctrl 4 / alt 8)
+// is ours and goes nowhere else; everything else is the game's.
+static u32 lobby_proc(void *dlg, u8 *ev) {
+  if (lobby_active && ev && (ev[0] == 0 || ev[0] == 1) && ev[1] == 0 && ev[12] == 0x75 /*VK_F6*/ && !(ev[13] & 0x0e)) {
+    if (ev[0] == 0) lobby_next_device();
+    return 1;
+  }
+  return orig_lobby_proc(dlg, ev);
+}
+
+// A free rectangle of the lobby dialog for the meter: right half, below the option boxes, above the bottom
+// buttons; it must not touch any control (hidden ones too) and must lie inside the dialog's surface.
+static int lobby_pick_rect(u8 *dlg, s32 sw, s32 sh) {
+  for (s32 y = 304; y + LOBBY_H <= 436; y += 2) {
+    s32 x = 404, ok = 1, guard = 0;
+    if (x + LOBBY_W > sw || y + LOBBY_H > sh) return 0;
+    for (u8 *c = *(u8 **)(dlg + 0x46); c && guard < 400 && ok; c = *(u8 **)c, guard++) {
+      s32 l = *(s16 *)(c + 4), t = *(s16 *)(c + 6), r = *(s16 *)(c + 8), b = *(s16 *)(c + 10);
+      if (l <= x + LOBBY_W && r >= x - 2 && t <= y + LOBBY_H && b >= y - 2) ok = 0;
+    }
+    if (ok && guard < 400) { lobby_x = (s16)x; lobby_y = (s16)y; return 1; }
+  }
+  return 0;
+}
+
+static void lobby_text(char *t) {   // what the line says; printable ASCII only (the font may lack other glyphs)
+  char *e = t; u32 st = mic_state, n = mic_ndevs;
+  if (!cfg_mic) e = append(e, "CamRec: microphone off (camrec.ini mic=0)");
+  else if (st == MS_RECORDING) {
+    e = append(e, "Mic: ");
+    char nm[32]; zero((u8 *)nm, sizeof nm); copy((u8 *)nm, (const volatile u8 *)mic_name, 31);
+    if (mic_cur == DEV_DEFAULT) e = append(e, "(default) ");
+    e = append_n(e, nm, 31);
+  } else if (st == MS_STARTING) e = append(e, "Mic: starting...");
+  else if (st == MS_NO_DEVICE || (n != 0xffffffffu && n == 0)) e = append(e, "Mic: none found");
+  else if (st == MS_LOST) e = append(e, "Mic: lost, retrying...");
+  else e = append(e, "Mic: unavailable");
+  if (cfg_mic && n != 0xffffffffu && n > 0) e = append(e, "  [F6]");
+  for (char *p = t; *p; p++) if (*p < 0x20 || *p > 0x7e) *p = '?';
+}
+static char *append_r(char *e, s32 v) {   // v / 100 with one decimal ("1.2", "-0.4")
+  if (v < 0) { *e++ = '-'; v = -v; }
+  v = (v + 5) / 10; if (v > 9999) v = 9999;
+  e = append_dec(e, (u32)v / 10); *e++ = '.'; *e++ = (char)('0' + v % 10); *e = 0;
+  return e;
+}
+// The Kmecometar line (micdsp.h km_*): empty without a working microphone; *bar = 1 when R now is shown.
+static void lobby_km_text(char *t, int *bar, s32 *live) {
+  *t = 0; *bar = 0; *live = 0;
+  if (!cfg_mic || mic_state != MS_RECORDING) return;
+  u32 cal = mic_km_cal; MQ_BARRIER();
+  s32 lv = mic_km_live, mn = mic_km_min;
+  char *e = t;
+  if (cal < 100) {
+    e = append(e, "Kmecometar: learning voice ");
+    append(append_dec(e, cal), "%");
+    return;
+  }
+  e = append(e, "Kmecometar "); append_r(e, mn);
+  *bar = 1; *live = lv;
+}
+
+// The lobby's idle callback, after ChatRoom_Idle: redraw the meter on the lobby dialog's surface, at most every
+// 50 ms and only when it changed. Only while the lobby itself runs (not a message box over it).
+static void (*orig_lobby_idle)(void *);
+static void lobby_skip(u32 why, u8 *dlg) {   // the log: each new reason a draw was skipped, once
+  if (llog_why == why) return;
+  llog_why = why;
+  llog_add("skip "); llog_dec((s32)why); llog_add(": dlg "); llog_hex((u32)dlg); llog_add(" chatroom dlg "); llog_hex(*(u32 *)A_ChatRoomDlg);
+  if (dlg) { llog_add(" flags "); llog_hex(*(u32 *)(dlg + 0x18)); llog_add(" surface "); llog_dec(*(s16 *)(dlg + 0x36)); llog_add("x"); llog_dec(*(s16 *)(dlg + 0x38)); llog_add(" pixels "); llog_hex(*(u32 *)(dlg + 0x3a)); }
+  llog_add("\r\n");
+  if (why == 4 && dlg && !llog_dumped) {   // no room: the controls
+    llog_dumped = 1; u32 guard = 0;
+    for (u8 *c = *(u8 **)(dlg + 0x46); c && guard < 60; c = *(u8 **)c, guard++) {
+      llog_add("  control "); llog_dec(*(s16 *)(c + 4)); llog_add(","); llog_dec(*(s16 *)(c + 6)); llog_add("-"); llog_dec(*(s16 *)(c + 8)); llog_add(","); llog_dec(*(s16 *)(c + 10)); llog_add("\r\n");
+    }
+  }
+  llog_flush();
+}
+static void lobby_draw(u8 *dlg) {
+  llog_idles++;
+  if (!lobby_active) { lobby_skip(6, dlg); return; }   // the lobby start not seen (or not multiplayer)
+  if (!dlg || dlg != *(u8 **)A_ChatRoomDlg) { lobby_skip(1, dlg); return; }
+  // (dlg is the dialog whose modal loop runs: the lobby's own, not a message box over it. Its flags +0x18 are
+  // 0xc02c in a real lobby: no "shown" bit to test.)
+  u32 now = GetTickCount();
+  if (now - lobby_draw_ms < 50) return;
+  lobby_draw_ms = now;
+  u8 *tgt = dlg + 0x36;
+  s32 pitch = *(s16 *)tgt, sh = *(s16 *)(tgt + 2); u8 *pix = *(u8 **)(tgt + 4);
+  if (!pix || pitch < 320 || sh < 240) { lobby_skip(3, dlg); return; }
+  if (!lobby_rect_state) {
+    lobby_rect_state = lobby_pick_rect(dlg, pitch, sh) ? 1 : -1;
+    if (lobby_rect_state > 0) { llog_add("meter at "); llog_dec(lobby_x); llog_add(","); llog_dec(lobby_y); llog_add("\r\n"); llog_flush(); }
+  }
+  if (lobby_rect_state < 0) { lobby_skip(4, dlg); return; }
+  if (llog_why != 5) { llog_why = 5; llog_add("drawing\r\n"); llog_flush(); }
+  llog_draws++;
+  char t[80], t2[80]; int kbar; s32 klive; lobby_text(t); lobby_km_text(t2, &kbar, &klive);
+  s32 khalf = (LOBBY_W - 2 - KM_TEXT_W) / 2 - 1, kx = klive * khalf / 200;   // R now: +-2 = the bar's ends
+  if (kx > khalf) kx = khalf; else if (kx < -khalf) kx = -khalf;
+  if (!kbar) kx = 0x7fffffff;
+  u32 lv = cfg_mic && mic_state == MS_RECORDING ? mic_level : 0, bits = 0;
+  while (lv) { bits++; lv >>= 1; }   // 0..15: about 6 dB per step
+  u32 bar = bits > 3 ? (bits - 3) * (LOBBY_W - 4) / 12 : 0;
+  if (bar > LOBBY_W - 4) bar = LOBBY_W - 4;
+  char key[160]; append(append(append(key, t), "|"), t2);
+  int same = lobby_shown_bar == bar && lobby_shown_km == kx; for (u32 i = 0; i < sizeof lobby_shown && same; i++) { if (lobby_shown[i] != key[i]) same = 0; if (!key[i]) break; }
+  if (same) return;
+  zero((u8 *)lobby_shown, sizeof lobby_shown); append_n(lobby_shown, key, sizeof lobby_shown - 1); lobby_shown_bar = bar; lobby_shown_km = kx;
+
+  s32 x = lobby_x, y = lobby_y;
+  void *old_tgt = *(void **)A_DrawTarget;
+  *(void **)A_DrawTarget = tgt;
+  // background back (the dialog's own image, as Ui_CtrlErase does), else the dialogs' fill colour
+  if (*(u32 *)(dlg + 0x10)) {
+    s16 r[6] = {(s16)x, (s16)y, (s16)(x + LOBBY_W - 1), (s16)(y + LOBBY_H - 1), LOBBY_W, LOBBY_H};   // as Ui_CtrlErase: l t r b (inclusive) w h
+    ((void (*)(s32, s32, void *, void *))FN_BlitRect)(x, y, dlg + 0xc, r);
+  } else for (s32 j = 0; j < LOBBY_H; j++) for (s32 i = 0; i < LOBBY_W; i++) pix[(y + j) * pitch + x + i] = 0xf8;
+  // the text, cut to fit (the game's small font, the dialogs' colour)
+  void *font = *(void **)A_MapMsgFont;
+  if (font && ((u8 *)font)[7] && ((u8 *)font)[7] <= 14) {
+    void *old_font = ((void *(*)(void))FN_FontGetCurrent)();
+    ((void (*)(void *))FN_FontSetCurrent)(font);
+    ((void (*)(s32))FN_FontSetColor)(2);
+    u32 len = 0; while (t[len]) len++;
+    while (len && ((s32 (*)(const char *))FN_FontTextWidth)(t) > LOBBY_W - 4) t[--len] = 0;
+    if (len) ((void (*)(s32, s32, const char *))FN_FontDrawText)(x + 2, y + 1, t);
+    len = 0; while (t2[len]) len++;
+    while (len && ((s32 (*)(const char *))FN_FontTextWidth)(t2) > (kbar ? KM_TEXT_W - 2 : LOBBY_W - 4)) t2[--len] = 0;
+    if (len) ((void (*)(s32, s32, const char *))FN_FontDrawText)(x + 2, y + 25, t2);
+    ((void (*)(s32))FN_FontSetColor)(1);   // back to the colour before (SetColor saved it)
+    ((void (*)(void *))FN_FontSetCurrent)(old_font);
+  }
+  // the meter: 6 px high under the text; green, yellow over -18 dB, red over -6 dB; the rest black
+  const u8 *col = (const u8 *)A_PlayerColorIdx;
+  u8 c_lo = col[2], c_mid = col[7], c_hi = col[0], c_bg = col[5];
+  for (s32 j = 0; j < 6; j++) {
+    u8 *row = pix + (y + 16 + j) * pitch + x + 2;
+    for (u32 i = 0; i < LOBBY_W - 4; i++) {
+      u32 k = i * 12 / (LOBBY_W - 4);
+      row[i] = i < bar ? (k >= 11 ? c_hi : k >= 9 ? c_mid : c_lo) : c_bg;
+    }
+  }
+  // Kmecometar: R now from the middle (white); calm to the left in blue, worked up to the right, red past +1
+  if (kbar) for (s32 j = 0; j < 6; j++) {
+    u8 *row = pix + (y + 30 + j) * pitch + x + KM_TEXT_W;
+    for (s32 i = -khalf; i <= khalf; i++)
+      row[khalf + i] = i == 0 ? col[6] : (kx > 0 && i > 0 && i <= kx) ? (i > khalf / 2 ? c_hi : c_mid) : (kx < 0 && i < 0 && i >= kx) ? col[1] : c_bg;
+  }
+  *(void **)A_DrawTarget = old_tgt;
+  s32 vp = *(s16 *)(dlg + 0x20);
+  if (vp >= 0 && vp < 64) *(volatile u8 *)(A_ViewportFlags + 20u * (u32)vp) |= 2;   // copy it to the screen
+}
+static void lobby_idle(void *dlg) {
+  if (orig_lobby_idle) orig_lobby_idle(dlg);
+  lobby_draw((u8 *)dlg);
+}
+
+// The lobby's start / end without ChatRoom_Run (the test harness has no lobby): 1 = begin, 0 = end.
+EXPORT void camrec_lobby_step(u32 begin) { if (begin) lobby_begin(); else lobby_end(); }
+
+static void (*orig_chatroom)(void);
+static void chatroom_hook(void) { lobby_begin(); orig_chatroom(); lobby_end(); }
 
 // ---- hooks
 static void *patch_call(u32 at, void *fn) {   // rewrite the rel32 of the call at `at`; returns the old target
@@ -614,11 +961,38 @@ static void *patch_call(u32 at, void *fn) {   // rewrite the rel32 of the call a
 static void (*orig_loop)(void);
 static u32 (*orig_run)(void);
 static void loop_hook(void) { orig_loop(); cam_sample(); }
+typedef u32 (*GetEvent)(u8 *ev, u32 flags);
+static GetEvent orig_getevent;
+static u32 getevent_hook(u8 *ev, u32 flags) {   // 1 = an event in *ev, which the game then handles as usual
+  u32 r = orig_getevent(ev, flags);
+  if (r && active && ev) cam_event(ev);
+  return r;
+}
 static u32 run_hook(void) { u32 r = orig_run(); cam_end(); return r; }
+
+static u32 patch_imm(u32 at, u32 v) {   // rewrite the imm32 at `at`; returns the old one
+  u32 *p = (u32 *)at, old, prev;
+  VirtualProtect(p, 4, 0x40 /*PAGE_EXECUTE_READWRITE*/, &old);
+  prev = *p; *p = v;
+  VirtualProtect(p, 4, old, &old);
+  return prev;
+}
 
 EXPORT void w2p_init(void) {
   orig_loop = (void (*)(void))patch_call(CALL_LOOP, (void *)loop_hook);
   orig_run = (u32 (*)(void))patch_call(CALL_RUN, (void *)run_hook);
+  if (*(u8 *)CALL_GETEVENT == 0xe8) orig_getevent = (GetEvent)patch_call(CALL_GETEVENT, (void *)getevent_hook);
+  // lobby: only when the code is as expected (an opcode check: call / push imm32 / mov [imm32], imm32)
+  int ok = *(u8 *)CALL_CHATROOM == 0xe8 && *(u8 *)(IMM_LOBBY_PROC - 1) == 0x68 && *(u16 *)(IMM_LOBBY_IDLE - 6) == 0x05c7;
+  llog_add("CamRec lobby log\r\ninit: chat room call "); llog_hex(CALL_CHATROOM + 5 + *(u32 *)(CALL_CHATROOM + 1));
+  llog_add(" proc "); llog_hex(*(u32 *)IMM_LOBBY_PROC); llog_add(" idle "); llog_hex(*(u32 *)IMM_LOBBY_IDLE);
+  llog_add(ok ? " -> lobby hooks installed\r\n" : " -> code not as expected, lobby hooks NOT installed\r\n");
+  if (ok) {
+    orig_lobby_proc = (LobbyProc)patch_imm(IMM_LOBBY_PROC, (u32)lobby_proc);
+    orig_lobby_idle = (void (*)(void *))patch_imm(IMM_LOBBY_IDLE, (u32)lobby_idle);
+    orig_chatroom = (void (*)(void))patch_call(CALL_CHATROOM, (void *)chatroom_hook);
+  }
+  llog_flush();
 }
 
 int WINAPI DllMainCRTStartup(void *inst, u32 reason, void *reserved) { (void)inst; (void)reason; (void)reserved; return 1; }

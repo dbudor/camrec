@@ -1,9 +1,11 @@
 # CamRec: War2Combat plugin for recording cameras and microphones
 
-`camrec.w2p` records each player's **viewport**, **mouse position** and **microphone** during a game. The War2
+`camrec.w2p` records each player's **viewport**, **mouse position**, **mouse buttons and keys** and **microphone**
+during a game. The War2
 replay viewer ([wc2replay](https://github.com/dbudor/wc2replay)) can then show and play them.
 - **Player view:** the camera follows the player's own screen and draws their cursor.
 - **Free view:** shows each player's viewport rectangle and cursor.
+- **Input (player view):** the drag box, clicks, the pressed command button, the keys pressed and actions per minute.
 - **Voices:** every player's speech plays along the replay at 1x, at the game time it was said.
 
 It is read-only towards the game: it never changes the sim or the game's own network traffic. Players without the
@@ -21,10 +23,31 @@ Created next to the game's exe on the first game, read at the start of every gam
 | key | default | meaning |
 |---|---|---|
 | `mic` | 1 | record the microphone in multiplayer games |
-| `mic_device` | (empty) | part of the microphone's name, e.g. `HyperX`; empty = the Windows default recording device. `camrec\mic-devices.txt` lists the names (Windows cuts them to 31 characters) |
+| `mic_device` | (empty) | the microphone's name, or part of it, e.g. `HyperX`; empty = the Windows default recording device. `camrec\mic-devices.txt` lists the names (Windows cuts them to 31 characters). F6 in the game lobby sets it |
 | `mic_broadcast` | 1 | also broadcast the voice packets on the LAN; 0 = only to the `.w2c` file (cameras still broadcast) |
 | `mic_gate` | 1 | keep only speech (a voice gate); 0 = keep everything |
 | `mic_notify` | 1 | a game message when recording starts ("CamRec: recording microphone (...)"), when there is no microphone, and when it records only silence (muted, or the Windows privacy switch) |
+
+## In the game lobby
+
+In the multiplayer chat room (before the game starts) CamRec shows, on the right below the option boxes:
+- **the microphone it will record**, e.g. `Mic: (default) Microphone (Realtek(R) Audio)  [F6]`;
+- **a level meter** under it: talk and it moves (green, yellow above about -18 dB, red above -6 dB);
+- **the Kmečometar** (`Kmecometar 1.2` and a bar): how worked up you sound, against your own normal voice, the way
+  the replay viewer's Voice tab and Kurčometar measure it (pitch in semitones and loudness in dB above your median,
+  in units of your own spread). It first learns your voice from 5 s of speech (`learning voice 40%`); then the
+  bar shows you now (middle = your normal; left in blue = calmer, right = more worked up, red past +1) and the
+  number is the last minute's kmečanje (R·seconds a minute, the Kurčometar's measure: calm counts half). F6 (another
+  microphone) starts the learning again. It measures how excited you sound, not why.
+
+**F6** switches to the next microphone (the Windows default, then each device in turn) and saves it as `mic_device`
+in `camrec.ini`, so the game records that one. Nothing is recorded or sent in the lobby; the meter only listens.
+With `mic=0` the line says the microphone is off. If the lobby has no free room there (another layout), nothing is
+drawn and F6 does nothing.
+
+`camrec\lobby.log` says what the lobby part saw: whether its hooks went in at startup, the lobby's start, where the
+meter went (or why a draw was skipped: 1 another dialog, 3 no surface, 4 no free room (with the
+controls), 6 the lobby's start not seen) and, at the end, the idle calls, draws and the microphone's state.
 
 ## What it records
 
@@ -33,6 +56,12 @@ changed. It keeps at most one sample every 8 ms.
 
 Each sample stamps the sim tick (`g_TickCount`, the counter the replay advances) and the milliseconds since that
 tick began. The viewer places a sample at `tick + ms / tick length`.
+
+It also notes the input the game takes in its main loop, as the game's own input queue hands it over:
+- every key press and release, with Shift / Ctrl / Alt and the character typed (chat typing included: it is
+  everything the player pressed);
+- left and right button presses, releases and double clicks, with the screen point;
+- when the drag box goes up (where it started, and whether Shift adds to the selection) and down.
 
 The samples are written two ways:
 - **Network:** a UDP broadcast to `255.255.255.255:34755`, about 5 per second (multiplayer games only). A capture
@@ -46,7 +75,7 @@ The samples are written two ways:
 |---|---|
 | 0 | `"W2CM"` |
 | 4 | u8 version (1) |
-| 5 | u8 kind: 1 start, 2 samples, 3 end |
+| 5 | u8 kind: 1 start, 2 samples, 3 end, 4 micinfo, 5 audio, 6 input |
 | 6 | u8 player (`g_LocalPlayer`) |
 | 7 | u8 network peer (`g_NetLgLocalPeer`) |
 | 8 | u32 session (one per game, per player) |
@@ -108,7 +137,17 @@ The samples are written two ways:
 | 30 | s16 ADPCM predictor, u8 step index, u8 0, u16 0 (the block's own start state: each block decodes alone) |
 | 36 | (n + 1) / 2 bytes of IMA ADPCM, first sample in the low nibble |
 
-Old viewers skip kinds 4 and 5.
+**input** (kind 6): u16 n at +16, u16 0, then n × 12 bytes:
+
+| offset | field |
+|---|---|
+| +0 | u32 tick |
+| +4 | u16 ms since that tick began |
+| +6 | u8 type: 0 key down, 2 key up, 4 left down, 5 left up, 6 left double, 7 right down, 8 right up, 9 right double (the game's event types); 32 drag box up, 33 drag box down |
+| +7 | u8 modifiers: 2 Shift, 4 Ctrl, 8 Alt (drag box up: 2 = Shift, adds to the selection) |
+| +8 | keys: u16 virtual key, u16 character typed (0 none). Mouse: s16 x, s16 y in screen pixels. Drag box up: s16 x, y where it started; down: the mouse |
+
+Key repeats are not stored. Old viewers skip kinds 4, 5 and 6.
 
 **`.w2c` file**: `"W2CF"`, u32 version 1, then `{u16 length, packet}` records. A `.w2r` converted by the viewer
 keeps the cameras as a `CAMR` chunk holding a `.w2c` image after the `END ` chunk.
@@ -141,8 +180,26 @@ writes each player's voice as a `.wav`.
 
 - `0x420efd`: the call to `Ui_AnimateResourceCounters` in the `Game_Run` main loop, where samples are taken.
 - `0x42a4ce`: the call to `Game_Run`; when it returns, the plugin flushes and closes the file.
+- `0x41c763`: the call to `Ui_GetInputEvent` in `Ui_PumpInputEvent` (Game_Run takes one input event per pass
+  through it). The plugin calls the original, and when it returned an event (and a game is being recorded) copies
+  a few bytes of it; the event goes on to the game unchanged. Only hooked if the instruction there is a call.
+- Lobby (only if the code there is as expected):
+  - `0x44f814`: the call to `ChatRoom_Run`: the meter's microphone thread starts before it and stops after it
+    (at most 300 ms, before the game starts);
+  - `0x41429f`: the `Lobby_DlgProc` pointer passed to `Ui_DialogRunModal`: F6 key events (virtual key 0x75, no
+    shift/ctrl/alt) are taken there and reach nothing else;
+  - `0x4142ac`: the `ChatRoom_Idle` pointer stored in `g_UiIdleCallback`: after it, every 50 ms and only while the
+    lobby dialog itself runs (not a message box over it), the meter is redrawn on the dialog's own surface
+    (`dialog+0x36`): background back with the game's `Gfx_BlitRect` (as `Ui_CtrlErase`), the text with the game's
+    small font, the bar written directly, then the dialog's viewport is marked to be copied to the screen.
+    The Kmečometar runs in the microphone thread (only in the lobby; `micdsp.h` `km_*`, floats, no libm): the
+    voice gate's frames, low-passed and decimated to 4 kHz, 40 ms frames, pitch by normalised autocorrelation;
+    medians and spreads from histograms of every voiced frame so far. The thread publishes three integers that the
+    lobby line reads.
+    The 216×44 rectangle is chosen once per lobby: right half, y 304..436, touching no control (hidden ones
+    included) and inside the surface; otherwise nothing is drawn.
 
-Both hooks keep the target they replace, so other plugins can hook the same calls.
+Every hook keeps the target it replaces, so other plugins can hook the same calls.
 
 Values it reads:
 - `g_TickCount` 0x4ace78
@@ -151,6 +208,8 @@ Values it reads:
 - `g_MapViewClipRect` 0x4ae838
 - `g_MinimapRect` 0x49f548
 - `g_LocalPlayer` 0x4acb18
+- `g_KeyDownBits` 0x4d6b20 (Shift / Ctrl / Alt held at a mouse press)
+- the drag box: `g_DragStart` 0x4c0ab8, Shift at its start 0x4c0ac8, up 0x4c0aca
 - the message lines 0x4b3f88 and their font 0x4d4fe0 (checked before showing a message)
 
 ## Build
@@ -185,7 +244,13 @@ broadcasts go into `W2_PCAP` and its files into `W2_CAMDIR`.
   - Python's CAMR image == the JS one.
 - `cc -O2 -pthread test_micdsp.c -lm`: the encoder, the gate, and the queue between two real
   threads (2 million packets; run it as x86_64 too, the game's memory ordering).
-- **Not covered by the emulator:** the game message (it has no fonts), real devices and drivers.
+- `test_micdsp.c` also checks the Kmečometar: the pitch of a voice-like tone, R near 0 in the normal voice, high
+  when higher and louder, below 0 when calmer; nothing on silence, hum or noise; bounded on garbage input.
+- `w2test -classic cam-lobby <pud> [bg]` (with `W2_MICWAV`: 24 s, and the Kmečometar bar must end worked up): the lobby meter on a fake lobby dialog (obstacle controls, a marked
+  pixel buffer): draws only inside a free rectangle, restores `g_DrawTarget`, takes F6 (saves the device, reopens
+  it), stops its thread; `bg` also runs the game's real `Gfx_BlitRect` for the background.
+- **Not covered by the emulator:** the game message and the lobby's text (it has no fonts), the real lobby, real
+  devices and drivers.
 - `tools/w2c.py file --wav DIR` writes each player's voice as a `.wav`.
 
 ## License

@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))            # pcap
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pcap'))   # (war2re tree)
 import pcapread
 
-KINDS = {1: 'START', 2: 'SAMPLES', 3: 'END', 4: 'MICINFO', 5: 'AUDIO'}
+KINDS = {1: 'START', 2: 'SAMPLES', 3: 'END', 4: 'MICINFO', 5: 'AUDIO', 6: 'INPUT'}
 MIC_STATES = {0: 'off', 1: 'starting', 2: 'recording', 3: 'unavailable', 4: 'no device', 5: 'lost', 6: 'stopped'}
 
 IMA_STEP = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
@@ -32,6 +32,10 @@ def adpcm_decode(data, n, pred, index):
         out.append(pred)
     return out
 
+# input event types: the game's (key: a = virtual key, b = character; mouse: a, b = screen point) and the drag box
+INPUT_TYPES = {0: 'key down', 2: 'key up', 4: 'left down', 5: 'left up', 6: 'left double', 7: 'right down', 8: 'right up',
+               9: 'right double', 32: 'drag start', 33: 'drag end'}
+
 def parse_packet(p):
     if len(p) < 16 or p[:4] != b'W2CM' or p[4] != 1: return None
     kind, player, peer, session, seq = p[5], p[6], p[7], *struct.unpack_from('<IH', p, 8)
@@ -45,6 +49,16 @@ def parse_packet(p):
     elif kind == 2:
         n = struct.unpack_from('<H', p, 16)[0]
         d['samples'] = [struct.unpack_from('<IHBBhh', p, 20 + 12 * i) for i in range(n) if 20 + 12 * i + 12 <= len(p)]
+    elif kind == 6:
+        n = struct.unpack_from('<H', p, 16)[0]
+        ev = []
+        for i in range(n):
+            o = 20 + 12 * i
+            if o + 12 > len(p): break
+            tick, ms, ty, mods = struct.unpack_from('<IHBB', p, o)
+            a, b = struct.unpack_from('<HH' if ty in (0, 2) else '<hh', p, o + 8)
+            ev.append((tick, ms, INPUT_TYPES.get(ty, ty), mods, a, b))
+        d['input'] = ev
     elif kind == 3 and len(p) >= 20:
         d['tick'] = struct.unpack_from('<I', p, 16)[0]
     elif kind == 4 and len(p) >= 68:
@@ -94,12 +108,17 @@ if __name__ == '__main__':
     pk = [parse_packet(p) for p in load(sys.argv[1])]
     pk = [p for p in pk if p]
     verbose = '-v' in sys.argv
-    ns = 0
+    ns = ni = 0
     last_info = {}
     for p in pk:
         if p['kind'] == 2:
             ns += len(p['samples'])
             if not verbose: continue
+        if p['kind'] == 6:
+            ni += len(p['input'])
+            if verbose:
+                for e in p['input']: print('INPUT', e)
+            continue
         if p['kind'] == 4:
             last_info[p['player']] = p
             if not verbose: continue
@@ -124,4 +143,4 @@ if __name__ == '__main__':
                 f.write(b'RIFF' + struct.pack('<I', 36 + len(d)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, 1, 1, 16000, 32000, 2, 16) + b'data' + struct.pack('<I', len(d)) + d)
             print(f'wrote {os.path.join(out, f"p{pl}.wav")} ({len(pcm) / 16000:.1f} s)')
     s = [x for p in pk if p['kind'] == 2 for x in p['samples']]
-    print(f'{len(pk)} packets, {ns} samples' + (f', ticks {s[0][0]}..{s[-1][0]}' if s else ''))
+    print(f'{len(pk)} packets, {ns} samples, {ni} input events' + (f', ticks {s[0][0]}..{s[-1][0]}' if s else ''))
