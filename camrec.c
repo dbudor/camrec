@@ -118,7 +118,7 @@ IMPORT int WINAPI closesocket(u32 s);
 #define FN_BlitRect 0x4887b0u         // (x, y, src image {w, h, pixels}, src rect {x, y, w, h}) clipped
 
 // ---- packet format (README.md)
-enum { K_START = 1, K_SAMPLES = 2, K_END = 3, K_MICINFO = 4, K_AUDIO = 5, K_INPUT = 6 };
+enum { K_START = 1, K_SAMPLES = 2, K_END = 3, K_MICINFO = 4, K_AUDIO = 5, K_INPUT = 6, K_AUDIO_OPUS = 7 };
 #define HDR 16
 #define SAMPLE 12
 #define MAX_SAMPLES 100
@@ -181,7 +181,7 @@ static void emit_to(const u8 *p, u32 len, int bcast) {
 static void emit(const u8 *p, u32 len) { emit_to(p, len, 1); }
 
 // ---------------------------------------------------------------- configuration (camrec.ini next to the exe)
-static int cfg_mic = 1, cfg_mic_bcast = 1, cfg_mic_notify = 1, cfg_mic_gate = 1;
+static int cfg_mic = 1, cfg_mic_bcast = 1, cfg_mic_notify = 1, cfg_mic_gate = 1, cfg_mic_opus = 1;
 static char cfg_mic_device[64];
 static const char ini_template[] =
   "; CamRec settings (camrec.w2p). Read when a game starts.\r\n"
@@ -195,8 +195,12 @@ static const char ini_template[] =
   "mic_broadcast=1\r\n"
   "; 1 = keep only the moments someone talks, 0 = keep everything (bigger files)\r\n"
   "mic_gate=1\r\n"
+  "; opus = Opus (a third of the size; camrec-opus.exe next to camrec.w2p does it, in its own process), adpcm = IMA\r\n"
+  "; ADPCM. Without camrec-opus.exe, or if it fails, CamRec records ADPCM.\r\n"
+  "mic_codec=opus\r\n"
   "; 1 = a game message when the microphone starts (or fails)\r\n"
   "mic_notify=1\r\n";
+static int equals_ci(const char *a, const char *b);
 static void read_config(void) {
   char ini[300];
   if (!game_dir_len) return;
@@ -207,6 +211,9 @@ static void read_config(void) {
   cfg_mic_bcast = GetPrivateProfileIntA("camrec", "mic_broadcast", 1, ini) != 0;
   cfg_mic_gate = GetPrivateProfileIntA("camrec", "mic_gate", 1, ini) != 0;
   cfg_mic_notify = GetPrivateProfileIntA("camrec", "mic_notify", 1, ini) != 0;
+  char codec[16]; codec[0] = 0;
+  GetPrivateProfileStringA("camrec", "mic_codec", "opus", codec, sizeof codec, ini); codec[sizeof codec - 1] = 0;
+  cfg_mic_opus = !equals_ci(codec, "adpcm");
   cfg_mic_device[0] = 0;
   GetPrivateProfileStringA("camrec", "mic_device", "", cfg_mic_device, sizeof cfg_mic_device, ini);
   cfg_mic_device[sizeof cfg_mic_device - 1] = 0;
@@ -245,6 +252,7 @@ enum { MS_OFF = 0, MS_STARTING = 1, MS_RECORDING = 2, MS_UNAVAILABLE = 3, MS_NO_
 #define MIC_FLAG_GATE 1
 #define MIC_FLAG_BCAST 2
 #define MIC_FLAG_SILENT 4
+#define MIC_FLAG_OPUS_FAILED 8
 
 typedef struct { char *data; u32 len, recorded, user, flags, loops; void *next; u32 reserved; } WAVEHDR;
 typedef struct { u16 mid, pid; u32 version; char name[32]; u32 formats; u16 channels, reserved; } WAVEINCAPSA;
@@ -288,7 +296,7 @@ static Adpcm mic_enc;
 static s16 mic_frame[MIC_FRAME]; static u32 mic_frame_n;
 static s16 mic_pre[MIC_PREROLL][MIC_FRAME]; static u32 mic_pre_n, mic_pre_at;
 static int mic_seg, mic_seg_first;
-static u8 mic_block[MIC_BLOCK / 2]; static u32 mic_block_n, mic_block_idx; static Adpcm mic_block_st;
+static u8 mic_block[MIC_BLOCK / 2]; static u32 mic_block_n, mic_block_idx, mic_block_next; static Adpcm mic_block_st;   // next: the sample after the last one encoded
 
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 static int equals_ci(const char *a, const char *b) {
@@ -393,20 +401,24 @@ static int mic_open(void) {
 }
 
 // One block packet (up to 100 ms) into the queue; dropped when the queue is full.
+// An audio packet's first 14 bytes: tick + ms of the sample `idx`, flags, idx, n samples.
+static void mic_stamp(u8 *d, u32 idx, u32 flags, u32 n) {
+  u32 wall_rel = 0, tick, ms;
+  if (mic_noff) {   // wall time of the block's first sample: best (smallest-latency) clock offset of recent buffers
+    s32 best = mic_off[0];
+    for (u32 i = 1; i < mic_noff && i < 32; i++) if (mic_off[i] < best) best = mic_off[i];
+    s32 t16 = best + (s32)idx; wall_rel = t16 > 0 ? (u32)t16 / 16 : 0;
+  }
+  th_lookup(mic_base_ms + wall_rel, &tick, &ms);
+  put32(d, tick); put16(d + 4, ms); put16(d + 6, flags); put32(d + 8, idx); put16(d + 12, n);
+}
 static void mic_block_flush(int end) {
   if (!mic_block_n && !end) return;
+  if (!mic_block_n) mic_block_idx = mic_block_next;   // an empty end block: where the stretch ended
   MqSlot *s = mq_reserve(&mq);
   if (s) {
-    u32 wall_rel = 0, tick, ms;
-    if (mic_noff) {   // wall time of the block's first sample: best (smallest-latency) clock offset of recent buffers
-      s32 best = mic_off[0];
-      for (u32 i = 1; i < mic_noff && i < 32; i++) if (mic_off[i] < best) best = mic_off[i];
-      s32 t16 = best + (s32)mic_block_idx; wall_rel = t16 > 0 ? (u32)t16 / 16 : 0;
-    }
-    th_lookup(mic_base_ms + wall_rel, &tick, &ms);
     u8 *d = s->data; u32 bytes = (mic_block_n + 1) / 2;
-    put32(d, tick); put16(d + 4, ms); put16(d + 6, (mic_seg_first ? 1 : 0) | (end ? 2 : 0));
-    put32(d + 8, mic_block_idx); put16(d + 12, mic_block_n); put16(d + 14, (u16)mic_block_st.pred);
+    mic_stamp(d, mic_block_idx, (mic_seg_first ? 1 : 0) | (end ? 2 : 0), mic_block_n); put16(d + 14, (u16)mic_block_st.pred);
     d[16] = (u8)mic_block_st.index; d[17] = 0; put16(d + 18, 0);
     if (bytes > MQ_DATA - 20) bytes = MQ_DATA - 20;
     copy(d + 20, mic_block, bytes);
@@ -419,8 +431,241 @@ static void mic_block_flush(int end) {
 static void mic_block_add(const s16 *fr, u32 idx) {
   if (!mic_block_n) { mic_block_idx = idx; mic_block_st = mic_enc; }
   adpcm_encode(&mic_enc, fr, MIC_FRAME, mic_block + mic_block_n / 2);
-  mic_block_n += MIC_FRAME;
+  mic_block_n += MIC_FRAME; mic_block_next = idx + MIC_FRAME;
   if (mic_block_n >= MIC_BLOCK) mic_block_flush(0);
+}
+// IMA ADPCM: a frame into the current block (first: a new stretch of speech), the stretch's end
+static void adpcm_frame(const s16 *fr, u32 idx, int first) {
+  if (first) { mic_block_flush(0); mic_seg_first = 1; mic_enc.pred = fr[0]; mic_enc.index = 16; }
+  mic_block_add(fr, idx);
+}
+static void adpcm_end(void) { mic_block_flush(1); }
+
+// ---- Opus, in its own process (camrec-opus.exe next to camrec.w2p; opus/camrec_opus.c): this thread writes each
+// 20 ms frame to its stdin and reads the packets back without ever waiting on it (PeekNamedPipe). Every frame stays
+// here until its packet came back; if the helper is missing, fails, falls behind by OX_LAG_MS or answers nonsense,
+// it is killed and those frames and the rest of this recording are IMA ADPCM, so nothing is lost. A job object
+// kills it with the game.
+typedef int (WINAPI *PFCreatePipe)(void **r, void **w, void *sa, u32 size);
+typedef int (WINAPI *PFCreateProcessA)(const char *app, char *cmd, void *psa, void *tsa, int inherit, u32 flags, void *env, const char *dir, void *si, void *pi);
+typedef int (WINAPI *PFPeekNamedPipe)(void *h, void *buf, u32 n, u32 *got, u32 *avail, u32 *left);
+typedef int (WINAPI *PFReadFile)(void *h, void *buf, u32 n, u32 *got, void *ov);
+typedef int (WINAPI *PFTerminateProcess)(void *h, u32 code);
+typedef void *(WINAPI *PFCreateJobObjectA)(void *sa, const char *name);
+typedef int (WINAPI *PFSetInformationJobObject)(void *job, int cls, void *info, u32 n);
+typedef int (WINAPI *PFAssignProcessToJobObject)(void *job, void *proc);
+typedef u32 (WINAPI *PFResumeThread)(void *t);
+typedef int (WINAPI *PFSetHandleInformation)(void *h, u32 mask, u32 flags);
+typedef int (WINAPI *PFInitAttrList)(void *list, u32 count, u32 flags, u32 *size);
+typedef int (WINAPI *PFUpdateAttr)(void *list, u32 flags, u32 attr, void *val, u32 size, void *prev, void *ret);
+typedef void (WINAPI *PFDeleteAttrList)(void *list);
+static struct {
+  int loaded;
+  PFCreatePipe createPipe; PFCreateProcessA createProcess; PFPeekNamedPipe peek; PFReadFile read; PFTerminateProcess terminate;
+  PFCreateJobObjectA createJob; PFSetInformationJobObject setJob; PFAssignProcessToJobObject assignJob; PFResumeThread resume;
+  PFSetHandleInformation setHandleInfo;
+  PFInitAttrList initAttr; PFUpdateAttr updateAttr; PFDeleteAttrList deleteAttr;   // Vista+: only the pipes inherited
+} kx;
+static int kx_load(void) {
+  if (kx.loaded) return kx.loaded > 0;
+  void *k = LoadLibraryA("kernel32.dll");
+  kx.loaded = -1;
+  if (!k) return 0;
+  kx.createPipe = (PFCreatePipe)GetProcAddress(k, "CreatePipe");
+  kx.createProcess = (PFCreateProcessA)GetProcAddress(k, "CreateProcessA");
+  kx.peek = (PFPeekNamedPipe)GetProcAddress(k, "PeekNamedPipe");
+  kx.read = (PFReadFile)GetProcAddress(k, "ReadFile");
+  kx.terminate = (PFTerminateProcess)GetProcAddress(k, "TerminateProcess");
+  kx.createJob = (PFCreateJobObjectA)GetProcAddress(k, "CreateJobObjectA");
+  kx.setJob = (PFSetInformationJobObject)GetProcAddress(k, "SetInformationJobObject");
+  kx.assignJob = (PFAssignProcessToJobObject)GetProcAddress(k, "AssignProcessToJobObject");
+  kx.resume = (PFResumeThread)GetProcAddress(k, "ResumeThread");
+  kx.setHandleInfo = (PFSetHandleInformation)GetProcAddress(k, "SetHandleInformation");
+  kx.initAttr = (PFInitAttrList)GetProcAddress(k, "InitializeProcThreadAttributeList");
+  kx.updateAttr = (PFUpdateAttr)GetProcAddress(k, "UpdateProcThreadAttribute");
+  kx.deleteAttr = (PFDeleteAttrList)GetProcAddress(k, "DeleteProcThreadAttributeList");
+  if (!kx.createPipe || !kx.createProcess || !kx.peek || !kx.read || !kx.terminate || !kx.resume || !kx.setHandleInfo) return 0;
+  kx.loaded = 1;   // (the job functions are optional)
+  return 1;
+}
+static void *dll_inst;                          // camrec.w2p's module (DllMain): camrec-opus.exe is next to it
+static void *ox_job;                            // one for the whole game process, never closed: the helper dies with it
+#define OX_PEND 64                              // frames in flight at most (1.28 s)
+#define OX_LAG_MS 1000                          // the oldest frame unanswered this long: the helper has failed
+#define OX_START_MS 10000                       // its "COP1" not seen this long after it started: failed (a first
+                                                // start can wait seconds on an antivirus scan; ADPCM meanwhile)
+enum { OX_OFF, OX_STARTING, OX_READY, OX_FAILED };
+static u32 ox_state, ox_start_ms;
+static int ox_active;                           // this stretch of speech goes to the helper (chosen where it starts)
+static void *ox_proc, *ox_in, *ox_out;          // the process, our end of its stdin, our end of its stdout
+static struct { u32 idx, ms; u8 end, first; s16 pcm[MIC_FRAME]; } ox_q[OX_PEND];   // in flight, in order
+static u32 ox_qh, ox_qt;                        // head (next to add), tail (oldest)
+static u8 ox_rx[512]; static u32 ox_rxn;        // bytes read, not yet a whole reply
+static u8 ox_blk[MQ_DATA]; static u32 ox_bn, ox_bbytes, ox_bidx, ox_bfirst, ox_bnext;   // the Opus block being filled
+#define OX_FRAMES 5                             // 100 ms a block, as ADPCM
+static volatile u32 mic_codec_now = 1;          // micinfo: 1 ADPCM, 2 Opus
+static volatile u32 mic_ox_failed;              // micinfo flag 8: the helper failed during this recording
+
+static void ox_block_flush(int end) {
+  if (!ox_bn && !end) return;
+  if (!ox_bn) ox_bidx = ox_bnext;   // an empty end block: where the stretch ended
+  MqSlot *s = mq_reserve(&mq);
+  if (s) {
+    u8 *d = s->data; u32 len = 16 + OX_FRAMES + ox_bbytes;
+    mic_stamp(d, ox_bidx, (ox_bfirst ? 1 : 0) | (end ? 2 : 0), ox_bn * MIC_FRAME);
+    d[14] = (u8)ox_bn; d[15] = 0;
+    for (u32 i = 0; i < OX_FRAMES; i++) d[16 + i] = ox_blk[i];
+    copy(d + 16 + OX_FRAMES, ox_blk + OX_FRAMES, ox_bbytes);
+    s->kind = K_AUDIO_OPUS; s->len = (u16)len;
+    mq_push(&mq);
+    mic_blocks = mic_blocks + 1;
+  } else mic_drops = mic_drops + 1;
+  ox_bn = 0; ox_bbytes = 0; ox_bfirst = 0; zero(ox_blk, OX_FRAMES);
+}
+static void ox_block_add(const u8 *pkt, u32 n, u32 idx, int first) {
+  if (ox_bn && (first || 16 + OX_FRAMES + ox_bbytes + n > MQ_DATA)) ox_block_flush(0);   // a new stretch / no room
+  if (!ox_bn) { ox_bidx = idx; ox_bfirst = first; }
+  ox_blk[ox_bn] = (u8)n; copy(ox_blk + OX_FRAMES + ox_bbytes, pkt, n);
+  ox_bn++; ox_bbytes += n; ox_bnext = idx + MIC_FRAME;
+  if (ox_bn == OX_FRAMES) ox_block_flush(0);
+}
+static void ox_close(void) {
+  if (ox_in) { CloseHandle(ox_in); ox_in = 0; }    // its stdin ends: it exits by itself
+  if (ox_out) { CloseHandle(ox_out); ox_out = 0; }
+  if (ox_proc) { kx.terminate(ox_proc, 0); CloseHandle(ox_proc); ox_proc = 0; }
+}
+// The helper failed: it is killed; the frames still in flight, and the rest of this recording, as IMA ADPCM.
+static void ox_fail(void) {
+  ox_close();
+  ox_state = OX_FAILED; mic_ox_failed = 1; mic_codec_now = 1; ox_active = 0;
+  ox_block_flush(0);
+  int cont = ox_qt != ox_qh && !ox_q[ox_qt & (OX_PEND - 1)].first;   // mid-stretch: ADPCM goes on from here
+  for (; ox_qt != ox_qh; ox_qt++) {
+    u32 i = ox_qt & (OX_PEND - 1);
+    if (ox_q[i].end) adpcm_end();
+    else { adpcm_frame(ox_q[i].pcm, ox_q[i].idx, ox_q[i].first || cont); cont = 0; if (!ox_q[i].first) mic_seg_first = 0; }
+  }
+}
+static int ox_spawn(void *module, const char *name);
+static int ox_start(void) {
+  if (!kx_load()) return 0;
+  return ox_spawn(dll_inst, "camrec-opus.exe") || ox_spawn(0, "plugin\\camrec-opus.exe");   // next to camrec.w2p / the game's plugin folder
+}
+static int ox_spawn(void *module, const char *name) {
+  char path[300]; u32 n = GetModuleFileNameA(module, path, 260);
+  if (!n || n >= 260) return 0;
+  while (n && path[n - 1] != '\\' && path[n - 1] != '/') n--;
+  path[n] = 0; append(path + n, name);
+  void *in_r = 0, *in_w = 0, *out_r = 0, *out_w = 0;
+  u32 sa[3] = {12, 0, 1};   // SECURITY_ATTRIBUTES, inheritable
+  if (!kx.createPipe(&in_r, &in_w, sa, 65536)) return 0;
+  if (!kx.createPipe(&out_r, &out_w, sa, 16384)) { CloseHandle(in_r); CloseHandle(in_w); return 0; }
+  kx.setHandleInfo(in_w, 1 /*HANDLE_FLAG_INHERIT*/, 0); kx.setHandleInfo(out_r, 1, 0);   // our ends stay ours
+  u8 si[72]; zero(si, sizeof si); put32(si, 68); put32(si + 44, 0x100 /*STARTF_USESTDHANDLES*/);   // STARTUPINFO(EX)A
+  put32(si + 56, (u32)in_r); put32(si + 60, (u32)out_w); put32(si + 64, 0);
+  u32 flags = 4 /*CREATE_SUSPENDED*/ | 0x08000000 /*CREATE_NO_WINDOW*/;
+  // Vista+: the child inherits only its two pipe ends, none of the game's other handles (its sockets...)
+  static union { u8 b[256]; u32 align; } attr; static void *inherit[2]; u32 asz = 0; int have_attr = 0;
+  if (kx.initAttr && kx.updateAttr && kx.deleteAttr) {
+    kx.initAttr(0, 1, 0, &asz);
+    if (asz && asz <= sizeof attr && kx.initAttr(attr.b, 1, 0, &asz)) {
+      inherit[0] = in_r; inherit[1] = out_w;
+      if (kx.updateAttr(attr.b, 0, 0x20002 /*PROC_THREAD_ATTRIBUTE_HANDLE_LIST*/, inherit, sizeof inherit, 0, 0)) {
+        have_attr = 1; put32(si, 72); put32(si + 68, (u32)attr.b); flags |= 0x80000 /*EXTENDED_STARTUPINFO_PRESENT*/;
+      } else kx.deleteAttr(attr.b);
+    }
+  }
+  u32 pi[4] = {0, 0, 0, 0};
+  int ok = kx.createProcess(path, 0, 0, 0, 1, flags, 0, 0, si, pi);
+  if (have_attr) kx.deleteAttr(attr.b);
+  CloseHandle(in_r); CloseHandle(out_w);   // the child's ends: its own now
+  if (!ok) { CloseHandle(in_w); CloseHandle(out_r); return 0; }
+  if (kx.createJob && kx.setJob && kx.assignJob) {
+    if (!ox_job) {
+      void *j = kx.createJob(0, 0);
+      u8 lim[112]; zero(lim, sizeof lim); put32(lim + 16, 0x2000 /*KILL_ON_JOB_CLOSE*/ | 0x400 /*DIE_ON_UNHANDLED_EXCEPTION*/);
+      if (j && !kx.setJob(j, 9 /*JobObjectExtendedLimitInformation*/, lim, sizeof lim)) { CloseHandle(j); j = 0; }
+      ox_job = j;
+    }
+    if (ox_job) kx.assignJob(ox_job, (void *)pi[0]);   // (fails inside another job on old Windows: then its stdin's end does it)
+  }
+  kx.resume((void *)pi[1]); CloseHandle((void *)pi[1]);
+  ox_proc = (void *)pi[0]; ox_in = in_w; ox_out = out_r;
+  return 1;
+}
+// Replies in: each completes the oldest frame in flight. 0 = the helper failed.
+static int ox_poll(void) {
+  for (;;) {
+    while (ox_qt != ox_qh && ox_q[ox_qt & (OX_PEND - 1)].end && ox_state == OX_READY) { ox_block_flush(1); ox_qt++; }   // a stretch ended
+    u32 avail = 0;
+    if (!kx.peek(ox_out, 0, 0, 0, &avail, 0)) return 0;
+    if (!avail) break;
+    u32 want = sizeof ox_rx - ox_rxn, got = 0; if (want > avail) want = avail;
+    if (!kx.read(ox_out, ox_rx + ox_rxn, want, &got, 0) || !got) return 0;
+    ox_rxn += got;
+    u32 at = 0;
+    if (ox_state == OX_STARTING) {
+      if (ox_rxn < 4) continue;
+      if (ox_rx[0] != 'C' || ox_rx[1] != 'O' || ox_rx[2] != 'P' || ox_rx[3] != '1') return 0;
+      ox_state = OX_READY; mic_codec_now = 2; at = 4;
+    }
+    while (at < ox_rxn) {
+      while (ox_qt != ox_qh && ox_q[ox_qt & (OX_PEND - 1)].end) { ox_block_flush(1); ox_qt++; }
+      u32 n = ox_rx[at];
+      if (at + 1 + n > ox_rxn) break;   // the rest of it later
+      if (!n || ox_qt == ox_qh) return 0;   // it failed a frame / an answer without a question
+      u32 i = ox_qt & (OX_PEND - 1);
+      ox_block_add(ox_rx + at + 1, n, ox_q[i].idx, ox_q[i].first);
+      ox_qt++; at += 1 + n;
+    }
+    for (u32 j = at; j < ox_rxn; j++) ox_rx[j - at] = ox_rx[j];
+    ox_rxn -= at;
+  }
+  u32 now = GetTickCount();
+  if (ox_state == OX_STARTING && now - ox_start_ms > OX_START_MS) return 0;
+  if (ox_qt != ox_qh && !ox_q[ox_qt & (OX_PEND - 1)].end && now - ox_q[ox_qt & (OX_PEND - 1)].ms > OX_LAG_MS) return 0;
+  return 1;
+}
+static void ox_push(const s16 *fr, u32 idx, int first, int end) {
+  if (ox_qh - ox_qt >= OX_PEND) { ox_fail(); if (end) adpcm_end(); else adpcm_frame(fr, idx, first); return; }
+  u32 i = ox_qh & (OX_PEND - 1);
+  ox_q[i].idx = idx; ox_q[i].ms = GetTickCount(); ox_q[i].end = (u8)end; ox_q[i].first = (u8)first;
+  if (!end) for (u32 k = 0; k < MIC_FRAME; k++) ox_q[i].pcm[k] = fr[k];
+  ox_qh++;
+  if (end) return;
+  u8 msg[1 + 2 * MIC_FRAME]; u32 w = 0;
+  if (first) { msg[0] = 'R'; if (!WriteFile(ox_in, msg, 1, &w, 0) || w != 1) { ox_fail(); return; } }
+  msg[0] = 'F'; copy(msg + 1, (const u8 *)fr, 2 * MIC_FRAME);
+  if (!WriteFile(ox_in, msg, sizeof msg, &w, 0) || w != sizeof msg) ox_fail();
+}
+// The encoder in use: frames of speech in order (first: a new stretch), then its end. A stretch goes to the helper
+// only if it was ready when the stretch began (until then ADPCM: nothing waits on a helper still starting).
+static void sink_frame(const s16 *fr, u32 idx, int first) {
+  if (first) ox_active = ox_state == OX_READY;
+  if (ox_active) ox_push(fr, idx, first, 0);
+  else adpcm_frame(fr, idx, first);
+}
+static void sink_end(void) {
+  if (ox_active) ox_push(0, 0, 0, 1);
+  else adpcm_end();
+  ox_active = 0;
+}
+// Each step of the thread while recording: the helper's replies.
+static void ox_step(void) {
+  if ((ox_state == OX_STARTING || ox_state == OX_READY) && !ox_poll()) ox_fail();
+}
+// The recording ends: what the helper still owes (at most wait_ms; what it does not deliver: ADPCM), then it goes.
+static void ox_finish(u32 wait_ms) {
+  u32 t0 = GetTickCount();
+  while ((ox_state == OX_STARTING || ox_state == OX_READY) && ox_qt != ox_qh) {
+    if (!ox_poll()) { ox_fail(); break; }
+    if (ox_qt == ox_qh) break;
+    if (GetTickCount() - t0 >= wait_ms) { ox_fail(); break; }
+    Sleep(5);
+  }
+  ox_block_flush(0);
+  ox_close();
+  if (ox_state != OX_FAILED) ox_state = OX_OFF;
 }
 static void mic_frame_done(const s16 *fr, u32 idx) {
   u32 lv = frame_level(fr, MIC_FRAME);
@@ -428,15 +673,14 @@ static void mic_frame_done(const s16 *fr, u32 idx) {
   if (idx < MIC_SILENT_SAMPLES && idx + MIC_FRAME >= MIC_SILENT_SAMPLES && mic_peak <= 2) mic_flags = mic_flags | MIC_FLAG_SILENT;
   int open = cfg_mic_gate ? gate_feed(&mic_gate, lv) : 1;
   if (open && !mic_seg) {   // speech starts: the pre-roll frames first
-    mic_seg = 1; mic_seg_first = 1; mic_block_n = 0;
+    mic_seg = 1;
     u32 k = mic_pre_n < MIC_PREROLL ? mic_pre_n : MIC_PREROLL, first = (mic_pre_at + MIC_PREROLL - k) % MIC_PREROLL;
-    mic_enc.pred = k ? mic_pre[first][0] : fr[0]; mic_enc.index = 16;
-    for (u32 j = 0; j < k; j++) mic_block_add(mic_pre[(first + j) % MIC_PREROLL], idx - (k - j) * MIC_FRAME);
+    for (u32 j = 0; j < k; j++) sink_frame(mic_pre[(first + j) % MIC_PREROLL], idx - (k - j) * MIC_FRAME, j == 0);
     mic_pre_n = 0;
-    mic_block_add(fr, idx);
-  } else if (open) mic_block_add(fr, idx);
+    sink_frame(fr, idx, k == 0);
+  } else if (open) sink_frame(fr, idx, 0);
   else {
-    if (mic_seg) { mic_block_flush(1); mic_seg = 0; }
+    if (mic_seg) { sink_end(); mic_seg = 0; }
     s16 *p = mic_pre[mic_pre_at]; for (u32 i = 0; i < MIC_FRAME; i++) p[i] = fr[i];
     mic_pre_at = (mic_pre_at + 1) % MIC_PREROLL; if (mic_pre_n < MIC_PREROLL) mic_pre_n++;
   }
@@ -479,19 +723,28 @@ static int mic_harvest(void) {
 }
 // One step of the microphone thread; 1 when it is finished. (Exported for the test harness, which has no threads.)
 EXPORT int camrec_mic_step(void) {
-  if (mic_stop) { if (mic_phase == 1) { mic_block_flush(mic_seg); mic_seg = 0; } mic_close(); if (mic_state == MS_RECORDING) mic_state = MS_STOPPED; return 1; }
+  if (mic_stop) {
+    if (mic_phase == 1 && mic_seg) { sink_end(); mic_seg = 0; }
+    mic_close(); ox_finish(150);
+    if (mic_state == MS_RECORDING) mic_state = MS_STOPPED;
+    return 1;
+  }
   if (mic_phase == 0) {          // open
-    if (mic_open()) mic_phase = 1;
+    if (mic_open()) {
+      mic_phase = 1;
+      if (!mic_monitor && cfg_mic_opus && ox_state == OX_OFF && ox_start()) { ox_state = OX_STARTING; ox_start_ms = GetTickCount(); }
+    }
     else { mic_phase = 2; mic_retry_at = GetTickCount() + MIC_RETRY_MS; if (mic_state == MS_UNAVAILABLE) return 1; }
   } else if (mic_phase == 1) {   // record
     if (mic_reopen != mic_reopen_seen) {   // the lobby picked another device
       mic_reopen_seen = mic_reopen; mic_close(); mic_state = MS_STARTING; mic_level = 0; mic_phase = 0;
       mic_km_reset();   // another voice path: a new baseline
     } else if (!mic_harvest()) {
-      if (mic_seg) { mic_block_flush(1); mic_seg = 0; }
+      if (mic_seg) { sink_end(); mic_seg = 0; }
       mic_close(); mic_state = MS_LOST; mic_phase = 2; mic_retry_at = GetTickCount() + MIC_RETRY_MS;
     }
   } else if ((s32)(GetTickCount() - mic_retry_at) >= 0 || mic_reopen != mic_reopen_seen) { mic_reopen_seen = mic_reopen; mic_phase = 0; }   // retry
+  ox_step();
   return 0;
 }
 static u32 WINAPI mic_main(void *arg) {
@@ -513,6 +766,7 @@ static void mic_start(u32 monitor) {
   mic_stop = 0; mic_phase = 0; mic_listed = 0; mic_peak = 0; mic_blocks = 0; mic_drops = 0; mic_name[0] = 0;
   mic_base_ms = GetTickCount(); mic_samples = 0; mic_noff = 0; mic_frame_n = 0; mic_pre_n = 0; mic_pre_at = 0;
   mic_seg = 0; mic_block_n = 0; zero((u8 *)&mic_gate, sizeof mic_gate); mic_enc.pred = 0; mic_enc.index = 0;
+  ox_state = OX_OFF; ox_active = 0; ox_qh = ox_qt = 0; ox_rxn = 0; ox_bn = 0; ox_bbytes = 0; zero(ox_blk, OX_FRAMES); mic_codec_now = 1; mic_ox_failed = 0;
   mic_state = MS_STARTING;
   u32 id;
   mic_thread = CreateThread(0, 64 * 1024, mic_main, 0, 0, &id);
@@ -565,8 +819,8 @@ static void mic_notify(u32 now) {
 static void send_micinfo(void) {
   u8 p[HDR + 52]; zero(p, sizeof p);
   header(p, K_MICINFO);
-  p[16] = (u8)mic_state; p[17] = 1 /*IMA ADPCM 4-bit mono*/; put16(p + 18, MIC_RATE); put16(p + 20, MIC_BLOCK);
-  put16(p + 22, mic_flags); put32(p + 24, mic_peak); put32(p + 28, mic_blocks); put32(p + 32, mic_drops);
+  p[16] = (u8)mic_state; p[17] = (u8)mic_codec_now /*1 IMA ADPCM, 2 Opus*/; put16(p + 18, MIC_RATE); put16(p + 20, MIC_BLOCK);
+  put16(p + 22, mic_flags | (mic_ox_failed ? MIC_FLAG_OPUS_FAILED : 0)); put32(p + 24, mic_peak); put32(p + 28, mic_blocks); put32(p + 32, mic_drops);
   if (mic_state == MS_RECORDING || mic_state == MS_STOPPED || mic_state == MS_LOST) copy(p + 36, (const volatile u8 *)mic_name, 31);
   emit(p, sizeof p);
 }
@@ -995,4 +1249,4 @@ EXPORT void w2p_init(void) {
   llog_flush();
 }
 
-int WINAPI DllMainCRTStartup(void *inst, u32 reason, void *reserved) { (void)inst; (void)reason; (void)reserved; return 1; }
+int WINAPI DllMainCRTStartup(void *inst, u32 reason, void *reserved) { (void)reserved; if (reason == 1) dll_inst = inst; return 1; }

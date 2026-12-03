@@ -13,8 +13,9 @@ plugin can play in the same game; only their camera is missing.
 
 ## Install
 
-Copy `camrec.w2p` into the War2Combat `plugin\` folder (next to `AutoWarLat.w2p`). It works alongside Peon2k and
-the other plugins.
+Copy `camrec.w2p` and `camrec-opus.exe` into the War2Combat `plugin\` folder (next to `AutoWarLat.w2p`). It works
+alongside Peon2k and the other plugins. `camrec-opus.exe` is the Opus voice encoder; without it CamRec still works and
+records the voice in IMA ADPCM (about 2.6 times bigger).
 
 ## Settings: `camrec.ini`
 
@@ -26,6 +27,7 @@ Created next to the game's exe on the first game, read at the start of every gam
 | `mic_device` | (empty) | the microphone's name, or part of it, e.g. `HyperX`; empty = the Windows default recording device. `camrec\mic-devices.txt` lists the names (Windows cuts them to 31 characters). F6 in the game lobby sets it |
 | `mic_broadcast` | 1 | also broadcast the voice packets on the LAN; 0 = only to the `.w2c` file (cameras still broadcast) |
 | `mic_gate` | 1 | keep only speech (a voice gate); 0 = keep everything |
+| `mic_codec` | opus | `opus`: Opus at 24 kbit/s, encoded by `camrec-opus.exe` in its own process; `adpcm`: IMA ADPCM 4-bit (64 kbit/s), in the plugin. Without the helper, or if it fails, CamRec records ADPCM |
 | `mic_notify` | 1 | a game message when recording starts ("CamRec: recording microphone (...)"), when there is no microphone, and when it records only silence (muted, or the Windows privacy switch) |
 
 ## In the game lobby
@@ -116,10 +118,10 @@ The samples are written two ways:
 | offset | field |
 |---|---|
 | 16 | u8 state: 0 off, 1 starting, 2 recording, 3 unavailable (no winmm / thread), 4 no device, 5 lost (reopening), 6 stopped |
-| 17 | u8 codec: 1 = IMA ADPCM 4-bit mono |
+| 17 | u8 codec in use: 1 = IMA ADPCM 4-bit mono (kind 5), 2 = Opus (kind 7) |
 | 18 | u16 sample rate (16000) |
 | 20 | u16 samples per block (1600) |
-| 22 | u16 flags: 1 voice gate, 2 broadcast, 4 silent (nothing above level 2 in the first 20 s) |
+| 22 | u16 flags: 1 voice gate, 2 broadcast, 4 silent (nothing above level 2 in the first 20 s), 8 the Opus helper failed during the game (the rest is ADPCM) |
 | 24 | u32 peak level (largest mean \|sample\| of a 20 ms frame) |
 | 28 | u32 blocks made |
 | 32 | u32 blocks dropped (queue full) |
@@ -136,6 +138,24 @@ The samples are written two ways:
 | 28 | u16 n samples |
 | 30 | s16 ADPCM predictor, u8 step index, u8 0, u16 0 (the block's own start state: each block decodes alone) |
 | 36 | (n + 1) / 2 bytes of IMA ADPCM, first sample in the low nibble |
+
+**audio, Opus** (kind 7): one block of up to 100 ms of speech, as up to five 20 ms Opus packets (16 kHz mono, 24
+kbit/s VBR, VOIP). A stretch of speech is one Opus stream: the encoder is reset where it starts (flag 1), so a
+decoder resets there too. Decoded audio comes out 104 samples (6.5 ms) late; the viewer takes that off.
+
+| offset | field |
+|---|---|
+| 16 | u32 tick of the block's first sample |
+| 20 | u16 ms since that tick began |
+| 22 | u16 flags: 1 speech starts, 2 speech ends (an end block may hold 0 samples) |
+| 24 | u32 sample index on the microphone's own clock |
+| 28 | u16 n samples (320 × packets) |
+| 30 | u8 packets (0..5), u8 0 |
+| 32 | u8[5] each packet's length |
+| 37 | the packets, back to back |
+
+A game starts in kind 5 until the helper is ready, then switches to kind 7 at a stretch of speech; it may switch
+back to kind 5 once, for good, if the helper fails.
 
 **input** (kind 6): u16 n at +16, u16 0, then n × 12 bytes:
 
@@ -166,6 +186,16 @@ writes each player's voice as a `.wav`.
   missing, or there is no device, the thread cannot start, or the device fails or is unplugged (no buffer for 3 s),
   the microphone stays off or retries every 3 s. A full queue drops audio. The cameras go on in every case.
 - **No heap, no CRT.** All buffers are static and every index is masked. The DLL imports only kernel32 and ws2_32.
+- **Opus in another process.** The Opus encoder (libopus) is not in the game: `camrec-opus.exe` runs as its own
+  process, started by the microphone thread (never the game's thread) at the start of a game, suspended, without
+  a window, inheriting only its two pipe ends (Vista and later), and put in a job object that kills it when the
+  game exits, crashes or is killed (and lets it die quietly on a fault of its own). The thread writes each 20 ms
+  frame of speech to its stdin and reads the packets back only when they are there (`PeekNamedPipe`), so it
+  never waits on it. Until the helper says it is ready (a first start can take seconds while an antivirus scans
+  it) speech is ADPCM; Opus takes over at the next stretch of speech. Every frame sent is kept until its packet
+  comes back: if the helper is missing, not ready in 10 s, dies, answers nonsense or falls 1 s behind, it is killed
+  and those frames and the rest of the game are encoded as ADPCM, in order, so nothing is lost. At the end of a game it gets 150 ms to deliver what it owes.
+  The process functions are looked up at run time; none missing is needed for the game, only for Opus.
 - **Multiplayer games only.** Nothing is recorded in single player.
 - **Timing.** The main loop notes when each tick began (the last 256). The thread stamps each block with tick + ms
   from the time of its first sample. That time is the buffer's completion time minus its length, using the
@@ -216,6 +246,8 @@ Values it reads:
 
 - With MinGW, like Peon2k: `make`.
 - Without MinGW: `./build.sh`, which uses clang + lld (Homebrew `llvm` and `lld`) and the `.def` import lists.
+- `camrec-opus.exe`: `opus/build.sh` (MinGW-w64 i686; it downloads libopus 1.5.2 once and checks its SHA-256).
+  Static, plain C (no SSE), imports only kernel32 and msvcrt. It also builds `camrec-opus-native` for the tests.
 
 The source is freestanding C with no CRT, importing only from kernel32 and ws2_32 (winmm is loaded at run time).
 `micdsp.h` holds the parts with no OS calls (encoder, voice gate, queue).
@@ -233,7 +265,9 @@ broadcasts go into `W2_PCAP` and its files into `W2_CAMDIR`.
   microphone thread) after each main-loop pass. Other settings:
   - `W2_MICFAIL=1`: the device fails to open;
   - `W2_CAMINI=key=value,...`: overrides `camrec.ini`;
-  - `W2_CAMLOG=file`: the clock → tick log.
+  - `W2_CAMLOG=file`: the clock → tick log;
+  - `W2_OPUS=camrec-opus-native`: the plugin's pipe / process calls get real pipes and that native build of the
+    helper; `W2_OPUSKILL=n` kills it after n frames.
 - `test_camrec.mjs` (viewer): plugin → capture and file → viewer → `.w2r`.
 - `test_mic.mjs` (viewer) checks:
   - one speech chunk per burst of a generated voice;
@@ -241,7 +275,11 @@ broadcasts go into `W2_PCAP` and its files into `W2_CAMDIR`.
   - the game time of every chunk against the clock log;
   - the viewer's scheduler;
   - the paths for no winmm, no device, `mic=0`, `mic_broadcast=0`, `mic_device` and `mic_gate=0`;
-  - Python's CAMR image == the JS one.
+  - Python's CAMR image == the JS one;
+  - Opus: only kind 7, the helper started suspended, windowless, inheriting only its pipes; the same samples and
+    timing as ADPCM; the decoded audio's loudness per 20 ms frame, level and pitch (voice.js) against the input;
+    `w2c.py --wav` == the viewer's decode;
+  - the helper killed mid-speech: no samples lost, the rest ADPCM, flag 8; no helper, and `mic_codec=adpcm`: ADPCM.
 - `cc -O2 -pthread test_micdsp.c -lm`: the encoder, the gate, and the queue between two real
   threads (2 million packets; run it as x86_64 too, the game's memory ordering).
 - `test_micdsp.c` also checks the Kmečometar: the pitch of a voice-like tone, R near 0 in the normal voice, high
@@ -250,8 +288,9 @@ broadcasts go into `W2_PCAP` and its files into `W2_CAMDIR`.
   pixel buffer): draws only inside a free rectangle, restores `g_DrawTarget`, takes F6 (saves the device, reopens
   it), stops its thread; `bg` also runs the game's real `Gfx_BlitRect` for the background.
 - **Not covered by the emulator:** the game message and the lobby's text (it has no fonts), the real lobby, real
-  devices and drivers.
-- `tools/w2c.py file --wav DIR` writes each player's voice as a `.wav`.
+  devices and drivers, and the Windows build of `camrec-opus.exe` (the emulator runs the native build of the same
+  source; Windows' pipes, job object and handle list are faked).
+- `tools/w2c.py file --wav DIR` writes each player's voice as a `.wav` (Opus through libopus via ctypes, if installed).
 
 ## License
 

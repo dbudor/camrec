@@ -2,3 +2,5 @@ build/
 *.o
 *.lib
 __pycache__/
+opus/opus-*/
+opus/camrec-opus-native
